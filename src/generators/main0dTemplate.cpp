@@ -59,7 +59,10 @@ int main(int argc, char* argv[]) {
     // PetscErrorCode ierr;
     // The communicator of PETSc must only contain the 0d solver, not the whole coupled MPI job.
     // PETSC_COMM_WORLD = comm0d;
-    // ierr = PetscInitialize(&argc, &argv, NULL, NULL);
+    // The arguments of main0d (-coupled, -ODEsolver, -T0, ...) are not PETSc options: they are not passed to PETSc, which
+    // would otherwise warn at the end that they were not used. PETSc options can be given in the environment variable
+    // PETSC_OPTIONS (e.g. export PETSC_OPTIONS="-ts_monitor" before launch_coupled_mpi.bash).
+    // ierr = PetscInitialize(NULL, NULL, NULL, NULL);
     // if (ierr != PETSC_SUCCESS) { std::cerr << "0d solver :: ERROR: PetscInitialize failed with error code " << ierr << std::endl; MPI_Abort(MPI_COMM_WORLD, 1); }
     // std::cout << "0d solver :: PETSc initialization complete : " << ierr << std::endl;
 
@@ -110,10 +113,10 @@ int main(int argc, char* argv[]) {
     // set and initialize the ODE solver.
     model0d->set_ode_solver(ODEsolver);
     
-    // open output file(s).
+    // output folder (the output files are opened below, after the start-up checks).
     std::string resFold = "./";
-    // The initial state files (initStatePath) must not be the output files of this run: openOutputFiles() empties
-    // these before they are read, by this solver and by the 1d solver.
+    // The initial state files (initStatePath) must not be the output files of this run: openOutputFiles() below empties
+    // these, possibly before the 1d solver reads them.
     if (initStatePath != "None") {
         for (const char* name : {"sol0D_states.txt", "sol0D_variables.txt"}) {
             struct stat sInit, sOut;
@@ -126,7 +129,6 @@ int main(int argc, char* argv[]) {
             }
         }
     }
-    model0d->openOutputFiles(resFold);
     
     // int N1d0d = 0;
     // int N1d0dTot = 0;
@@ -166,6 +168,11 @@ int main(int argc, char* argv[]) {
     double time;
     time = tIni;
     
+    // open output file(s): only now, after the handshake with the coupler, the checks of the time window and the
+    // initialisation of the model (e.g. reading initStatePath), so that a run that stops at start-up does not empty the
+    // output files of a previous run.
+    model0d->openOutputFiles(resFold);
+
     // t = 0 output row (pre_time = 0): the initial conditions, as the 1d solver. In a coupled run, it is written before
     // any exchange with the 1d solver, so the values received from it are 0 in this row.
     if (std::abs(tIni-tSaveRes)<=tolTime) {

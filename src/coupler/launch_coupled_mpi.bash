@@ -21,7 +21,8 @@
 #   SKIP_MPI_CHECK  0 (default): before launching, check that mpirun, the coupler, the 0d solver (and the
 #               PETSc it is built with, if any) and the mpi4py of the 1d solver all use the same MPI
 #               (implementation and version), and that the programs load the same MPI library file; stop
-#               with an error otherwise. 1: skip this check.
+#               with an error otherwise. 1: skip this check (the coupler and main0d are still checked to be builds
+#               of the current sources, which support the MPI coupling).
 #
 # The programs of the configuration file (python_path, solver0d_path) and COUPLER can be given by their
 # name only (e.g. python3): they are then looked up in PATH.
@@ -242,10 +243,7 @@ check_mpi_versions() {
     # 2) coupler and 0d solver: the MPI they were built with, and the MPI library they run with
     for label in coupler "0d solver"; do
         if [[ "$label" == coupler ]]; then exe="$COUPLER"; else exe="$SOLVER0D"; fi
-        # do not run an older executable that does not know the option (main0d would start a simulation)
-        if ! grep -aqF -e "$MPI_VERSION_OPTION" "$exe"; then
-            mpi_check_error "$exe does not support $MPI_VERSION_OPTION: rebuild it from the current sources (for main0d, regenerate the model)"
-        fi
+        # (an older executable that does not know the option is stopped before, see check_current_builds)
         out="$(run_limited "$exe" "$MPI_VERSION_OPTION" < /dev/null 2>&1 || true)"
         built="$(sed -n 's/^built with: //p' <<< "$out")"
         runs="$(sed -n 's/^runs with: //p' <<< "$out")"
@@ -332,6 +330,24 @@ print("module: " + MPI.__file__)
         mpi_check_error "MPI mismatch"
     fi
 }
+
+# The coupler and main0d must be built from the current (MPI) sources, also with SKIP_MPI_CHECK=1: an older build, e.g.
+# the coupler of the pipe coupling (an old src/coupler/coupler), does not join the MPI job, and the other programs would
+# wait for it forever. Such a build does not know the option $MPI_VERSION_OPTION, which is looked for in the file
+# itself, without running it (an older main0d would start a simulation).
+check_current_builds() {
+    local label exe
+    for label in coupler "0d solver"; do
+        if [[ "$label" == coupler ]]; then exe="$COUPLER"; else exe="$SOLVER0D"; fi
+        if ! grep -aqF -e "$MPI_VERSION_OPTION" "$exe"; then
+            echo "launch_coupled_mpi :: Error: the $label $exe is an older build, which does not support the MPI coupling" \
+                 "(option $MPI_VERSION_OPTION not found in it): rebuild it from the current sources (coupler: make -f" \
+                 "MakefileCoupler in src/coupler; main0d: regenerate the model and rebuild it)" >&2
+            exit 1
+        fi
+    done
+}
+check_current_builds
 
 SKIP_MPI_CHECK="${SKIP_MPI_CHECK:-0}"
 case "$SKIP_MPI_CHECK" in
