@@ -738,6 +738,16 @@ class CVS0DCppGenerator(object):
         def is_multi_port(port):
             return port.get("multi_port") in (True, 'True')
 
+        def takes_vessel_port(name):
+            # As in the CellML generator (__write_module_mapping_for_row): a neighbour is connected to one of the
+            # vessel_ports of this side of the module only if it has a vessel_port itself, in its entrance_ports or
+            # general_ports (out_vessels) or in its exit_ports or general_ports (inp_vessels). The other neighbours
+            # (e.g. baroreceptor, pressure_observer/flow_observer, material_prop_*, volume_sum) are connected through
+            # other port types, and take none: they must not be counted.
+            row = vessels_df.loc[vessels_df["name"] == name].iloc[0]
+            own_ports = row["entrance_ports"] if side == 'exit' else row["exit_ports"]
+            return any(port["port_type"] == "vessel_port" for port in list(own_ports) + list(row["general_ports"]))
+
         ports = vessel_tup.entrance_ports if side == 'entrance' else vessel_tup.exit_ports
         neighbours = list(vessel_tup.inp_vessels if side == 'entrance' else vessel_tup.out_vessels)
         vessel_ports = [port for port in ports if port["port_type"] == "vessel_port"]
@@ -771,23 +781,28 @@ class CVS0DCppGenerator(object):
         elif side == 'exit':
             # Several exit vessel_ports (e.g. split junction: v_out_1, v_out_2): the 1d vessel must get the one that
             # the CellML generator (__write_module_mapping_for_row) leaves to it. The CellML generator connects them
-            # while processing the row of this module: it walks out_vessels in order and gives each one the next
-            # free exit vessel_port. A 1d out_vessel also takes one (no mapping is written for it, but the port is
-            # marked as used), so the k-th out_vessel gets the k-th exit vessel_port: k = position in out_vessels.
+            # while processing the row of this module: it walks out_vessels in order and gives each one with a
+            # vessel_port the next free exit vessel_port. A 1d out_vessel also takes one (no mapping is written for it,
+            # but the port is marked as used), so the k-th out_vessel with a vessel_port gets the k-th exit
+            # vessel_port: k = position of the 1d vessel among the out_vessels with a vessel_port.
             # Example: out_vessels = [z (0d), A_dn (1d)] -> z gets v_out_1, A_dn gets v_out_2 (k = 1).
+            # Example: out_vessels = [baro (baroreceptor), A_dn (1d), z (0d)] -> A_dn gets v_out_1 (k = 0), z gets
+            # v_out_2: baro takes no vessel_port, so k is not the position of A_dn in out_vessels.
             # If an out_vessel is a Min_/MinNout_ junction, the CellML generator does not mark the ports as used
             # (they are shared), so the rule does not hold.
             if any(vessel_type_of(name).startswith(("Min_", "MinNout_")) for name in neighbours):
                 error("the module has several exit vessel_ports and one of its out_vessels is a Min_/MinNout_ "
                       "junction: which vessel_port is connected to the 1d vessel is not defined.")
-            k = neighbours.index(vessel_1d)
+            out_ports = [name for name in neighbours if vessel_type_of(name) == "FV1D_vessel" or takes_vessel_port(name)]
+            k = out_ports.index(vessel_1d)
         else:
             # Several entrance vessel_ports (e.g. merge junction: v_in_1, v_in_2). The CellML generator connects them
-            # while processing the rows of the upstream modules: each 0d inp_vessel takes the first free entrance
-            # vessel_port of this module. The rows of the 1d vessels (module_format cpp) are skipped, so they never
-            # take one: the 0d inp_vessels get the first ports, and the 1d vessels the ones after them, in the order
-            # of inp_vessels (the CellML generator writes nothing for them, so this order is a choice made here).
-            # k = (number of 0d inp_vessels) + (position of this 1d vessel among the 1d inp_vessels).
+            # while processing the rows of the upstream modules: each 0d inp_vessel with a vessel_port takes the first
+            # free entrance vessel_port of this module (an inp_vessel without one, e.g. a controller, takes none).
+            # The rows of the 1d vessels (module_format cpp) are skipped, so they never take one: the 0d inp_vessels
+            # get the first ports, and the 1d vessels the ones after them, in the order of inp_vessels (the CellML
+            # generator writes nothing for them, so this order is a choice made here).
+            # k = (number of 0d inp_vessels with a vessel_port) + (position of this 1d vessel among the 1d inp_vessels).
             # Example: inp_vessels = [A_up (1d), z (0d)] -> z gets v_in_1, A_up gets v_in_2 (k = 1 + 0), which is
             # not the position of A_up in inp_vessels.
             # If an inp_vessel is a Nout_/MinNout_ junction, the CellML generator does not mark the ports as used
@@ -796,7 +811,8 @@ class CVS0DCppGenerator(object):
                 error("the module has several entrance vessel_ports and one of its inp_vessels is a Nout_/MinNout_ "
                       "junction: which vessel_port is connected to the 1d vessel is not defined.")
             inp_1d = [name for name in neighbours if vessel_type_of(name) == "FV1D_vessel"]
-            k = (len(neighbours) - len(inp_1d)) + inp_1d.index(vessel_1d)
+            inp_0d = [name for name in neighbours if vessel_type_of(name) != "FV1D_vessel" and takes_vessel_port(name)]
+            k = len(inp_0d) + inp_1d.index(vessel_1d)
         
         if k >= len(vessel_ports):
             error(f"it would be connected to vessel_port {k+1}, but the module has only {len(vessel_ports)} vessel_ports "
