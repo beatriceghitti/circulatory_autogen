@@ -276,6 +276,30 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
             sys.exit(f"generate1DPythonModelFiles :: ERROR: {len(conns_at_node)} 1d-0d connections at the same node, on "
                      f"{', '.join(vess[e[0]]['name'] + (' inlet' if e[1] == 0 else ' outlet') for e in conns_at_node)}: "
                      f"only one 1d-0d connection per node is possible")
+        # A 0D module that sends a pressure (and a resistance) can only be coupled to one 1D vessel: the 1D solver does not
+        # solve a junction of several 1D vessels with it (getBC_coupled1D0D() of the 1D solver). The connection sends a
+        # pressure if the 0D module has a flow BC on this side, or a pressure BC exchanged as a flow BC (set by
+        # generate_cpp(), which runs before this generator, in the same conn_1d_0d_info).
+        conn = conn_1d_0d_info[str(conn_ends.index(conns_at_node[0])+1)]
+        if len(ends) > 1 and conn['cellml_bc_flow0_or_press1'] == 0:
+            iC, sideC = conns_at_node[0]
+            listC = df_vess.at[iC,'inp_vessels'] if sideC == 0 else df_vess.at[iC,'out_vessels']
+            name0d = ', '.join(name for name in listC if name not in idx_by_name)
+            upstream = sideC == 0 # the 0D module is upstream of the node (its outlet is at the inlet of a 1D vessel)
+            if conn.get('pressure_bc_as_flow_bc', 0) == 1:
+                why = ("has a pressure BC on this side, but the flow it sends depends linearly on the pressure received from "
+                       "the 1D solver, so it is exchanged as a flow BC: it sends a pressure and a resistance")
+                fix = "a 0D module whose flow on this side does not depend directly on the received pressure (e.g. a flow state)"
+            else:
+                why = (f"has a flow BC on this side (BC_type {'pv or vv' if upstream else 'vp or vv'}): it receives the flow "
+                       "and sends a pressure and a resistance")
+                fix = (f"a 0D module with a pressure BC on this side (BC_type {'pp or vp' if upstream else 'pp or pv'}), "
+                       "which sends a flow")
+            sys.exit(f"generate1DPythonModelFiles :: ERROR: the 1d-0d connection of the 0D module {name0d} is at a node with "
+                     f"{len(ends)} 1D vessel ends ({', '.join(vess[e[0]]['name'] + (' inlet' if e[1] == 0 else ' outlet') for e in ends)}), "
+                     f"and {name0d} {why}. NOTE: coupling several 1D vessels to a 0D module that sends a pressure is not "
+                     f"implemented yet in the 1D solver, only one 1D vessel can be coupled to it. Use {fix}, or connect a "
+                     f"single 1D vessel to {name0d}.")
         nodes[iN] = {'id' : iN, 'type' : 999, 'vess_list' : []} # code 999: hybrid junction / 1d-0d connection
         for (iB, sideB) in ends:
             vess[iB]['n1' if sideB == 0 else 'n2'] = iN
