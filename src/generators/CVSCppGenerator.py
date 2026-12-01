@@ -4404,7 +4404,7 @@ class CVS1DPythonGenerator(object):
     def __init__(self, model, file_prefix, vessels1d_csv_abs_path, parameters_csv_abs_path,
                 model_1d_config_path, generated_model_subdir, cpp_generated_models_dir=None,
                 solver='CVODE', dtSample=1e-3, dtSolver=1e-4, pre_time=None, sim_time=None, T0=None,
-                petsc_solver=None, conn_1d_0d_info=None, inflow_func_1d=None, bc_modules_1d=None):
+                petsc_solver=None, conn_1d_0d_info=None, inflow_func_1d=None, bc_modules_1d=None, material_modules_1d=None):
         '''
         Constructor
         pre_time, sim_time: time window of the user inputs (see get_time_window())
@@ -4416,6 +4416,9 @@ class CVS1DPythonGenerator(object):
         bc_modules_1d: boundary modules at the 1D vessels, replaced by boundary conditions of the 1D solver
                        (bc_modules_1d of the model parser): their values are written into input.ini (see
                        generate1DPythonSimInitFile())
+        material_modules_1d: vessel_type of the vessel-property module (K_tube_<vessel>) of each 1D vessel that has one
+                             (material_modules_1d of the model parser): the constants of the wave speed laws of the
+                             material_prop_..._fromPWV modules are written into input.ini (see generate1DPythonSimInitFile())
         '''
 
         self.model = model
@@ -4447,6 +4450,7 @@ class CVS1DPythonGenerator(object):
         self.conn_1d_0d_info = conn_1d_0d_info
         self.inflow_func_1d = inflow_func_1d
         self.bc_modules_1d = bc_modules_1d
+        self.material_modules_1d = material_modules_1d
 
         self.generated_model_subdir = generated_model_subdir
         if cpp_generated_models_dir is None:
@@ -4481,7 +4485,8 @@ class CVS1DPythonGenerator(object):
                     computeTotBV = True
         generate1DPythonSimInitFile(self.params_df, vess1d, nodes1d, self.initFile1d, self.file_prefix, self.run1dFold, self.ODEsolver, self.dtSample, computeTotBV,
                                     self.T0, self.pre_time, self.sim_time, petsc_solver=self.petsc_solver,
-                                    inflow_func_1d=self.inflow_func_1d, bc_modules_1d=self.bc_modules_1d)
+                                    inflow_func_1d=self.inflow_func_1d, bc_modules_1d=self.bc_modules_1d,
+                                    material_modules_1d=self.material_modules_1d)
 
 
         if self.file_prefix.endswith("_1d"):

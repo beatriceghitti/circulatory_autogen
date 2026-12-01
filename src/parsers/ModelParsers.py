@@ -42,6 +42,7 @@ class CSV0DModelParser(object):
 
         self.conn_1d_0d_info = None
         self.bc_modules_1d = None
+        self.material_modules_1d = None
 
     @staticmethod
     def __exit_uncoupled_bc(name_0d, vessel_type_0d, BC_type_0d, vess1d, side_1d):
@@ -184,15 +185,19 @@ class CSV0DModelParser(object):
 
         # Vessel-property modules of the 1d vessels (vessel_type material_prop_..., e.g. K_tube_<vessel>): the tube law of a
         # 1d vessel is managed by the 1d solver, which takes its wall properties from the parameters of the module
-        # K_tube_<vessel> (E_K_tube_<vessel>, K_m_K_tube_<vessel>, see Python1DModelFilesGenerator.py). This module is
+        # K_tube_<vessel> (E_K_tube_<vessel>, h_0_K_tube_<vessel>, K_m_K_tube_<vessel>, see Python1DModelFilesGenerator.py),
+        # and from the global constants of its wave speed law for a material_prop_..._fromPWV module (see
+        # generate1DPythonSimInitFile()). This module is
         # removed from the vessel lists and from the 0d model, and must be named K_tube_<vessel>, in the out_vessels of
         # the vessel, with BC_type nn and the vessel as inp_vessels. Recognised by its name (K_tube_...) or by its
         # vessel_type, so that a vessel-property module named otherwise gets this message, not the ones of the 0d
         # modules coupled to the 1d vessel below.
+        # material_modules_1d: 1d vessel name -> vessel_type of its vessel-property module (for the 1d generator)
         def is_vessel_property_module(name):
             rows = vessels_df_0d[vessels_df_0d["name"]==name]
             return len(rows) > 0 and str(rows["vessel_type"].iloc[0]).startswith("material_prop")
         vessel_property_modules_to_drop = []
+        self.material_modules_1d = {}
         for i in range(vessels_df_1d.shape[0]):
             vess1d = vessels_df_1d.at[i,"name"]
             for column in ("inp_vessels", "out_vessels"):
@@ -221,6 +226,7 @@ class CSV0DModelParser(object):
                         sys.exit(1)
                     print(f"WARNING: found {name} module coupled to FV1D_vessel {vess1d}. Removing it for now as tube law of 1D vessels is completely managed in 1D model solver.")
                     vessel_property_modules_to_drop.append(name)
+                    self.material_modules_1d[vess1d] = str(rows["vessel_type"].iloc[0])
                 vessels_df_1d.at[i,column] = ' '.join(kept)
         if vessel_property_modules_to_drop:
             vessels_df_0d = vessels_df_0d[~vessels_df_0d["name"].isin(vessel_property_modules_to_drop)].reset_index(drop=True)

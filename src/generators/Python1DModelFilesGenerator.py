@@ -60,8 +60,8 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
         
         vess[i] = {'id' : i, 'name' : nameV,
                     'n1' : -1, 'n2' : -1,
-                    'r_prox' : -1.0, 'r_dist' : -1.0, 'len' : -1.0, 
-                    'Ee' : -1.0, 'Km' : -1.0, 'P0' : -1.0, 'Pext' : -1.0,
+                    'r_prox' : -1.0, 'r_dist' : -1.0, 'len' : -1.0,
+                    'Ee' : -1.0, 'h' : -1.0, 'Km' : -1.0, 'P0' : -1.0, 'Pext' : -1.0,
                     'type' : -1}
                 
     # for i in range(nV):
@@ -147,6 +147,33 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
                 sys.exit(f"Parameter {nameP} not found in parameters dataframe. Parameter {nameP2} found instead but with multiple matches.")
         elif len(idxParam)>1:
             sys.exit(f"Multiple matches for parameter {nameP} found in parameters dataframe.")
+
+        # wall thickness h_0 (material_prop_const module K_tube_<vessel>, or the vessel module): written in the vessel file
+        # if > 0; otherwise -1, and the 1D solver computes it from the reference radius with its empirical ADAN law (as
+        # material_prop_const with h_0 <= 0; veins: h/r = 0.05)
+        nameP = "h_0_K_tube_"+nameV
+        idxParam = df_params.index[df_params["variable_name"] == nameP].tolist()
+        nameP2 = "h_0_"+nameV
+        idxParam2 = df_params.index[df_params["variable_name"] == nameP2].tolist()
+        hVal = -1.0
+        if len(idxParam)==1:
+            hVal = float(df_params.at[idxParam[0],"value"])
+        elif len(idxParam)==0:
+            if len(idxParam2)==1:
+                print(f"Parameter {nameP} not found in parameters dataframe, parameter {nameP2} found instead.")
+                hVal = float(df_params.at[idxParam2[0],"value"])
+            elif len(idxParam2)==0:
+                print(f"Parameters {nameP} and {nameP2} both not found in parameters dataframe. Wall thickness computed by the 1D solver (ADAN law).")
+            elif len(idxParam2)>1:
+                sys.exit(f"Parameter {nameP} not found in parameters dataframe. Parameter {nameP2} found instead but with multiple matches.")
+        elif len(idxParam)>1:
+            sys.exit(f"Multiple matches for parameter {nameP} found in parameters dataframe.")
+        if hVal>0.:
+            vess[i]['h'] = hVal*convLen
+        else:
+            if len(idxParam)+len(idxParam2)>0:
+                print(f"Wall thickness h_0 = {hVal} <= 0 for vessel {nameV}: computed by the 1D solver (ADAN law).")
+            vess[i]['h'] = -1.0
 
         nameP = "K_m_K_tube_"+nameV
         idxParam = df_params.index[df_params["variable_name"] == nameP].tolist()
@@ -549,7 +576,7 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
         f.write("%.18e " % (-1.0)) # total terminal resistance
         f.write("%.18e " % (-1.0)) # terminal compliance
         
-        f.write("%.18e " % (-1.0)) # wall thickness - not provided if directly computed by the 1D BFM solver
+        f.write("%.18e " % (vess[i]['h'])) # wall thickness (-1: computed by the 1D solver, ADAN law; used with wallthickness 0 in input.ini)
 
         f.write("%.18e " % (vess[i]['Ee'])) # elastic/Young modulus (used with Ee/EeV < 0 in input.ini)
         f.write("%.18e " % (0.0)) # tilt angle relative to the horizontal (used only with gravity)
@@ -587,7 +614,8 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
 
 
 def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_prefix, run_folder, ODEsolver, dtSample, computeTotBV,
-                                T0, pre_time, sim_time, petsc_solver='CN', inflow_func_1d=None, bc_modules_1d=None):
+                                T0, pre_time, sim_time, petsc_solver='CN', inflow_func_1d=None, bc_modules_1d=None,
+                                material_modules_1d=None):
     # T0: cardiac period, parameter T of the model (get_cardiac_period() in CVSCppGenerator.py)
     # pre_time, sim_time: time window of the user inputs (get_time_window() in CVSCppGenerator.py)
     # petsc_solver: PETSc time integration scheme with ODEsolver PETSC, the same as in the 0d solver
@@ -598,6 +626,9 @@ def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_
     # bc_modules_1d: boundary modules at the 1D vessels, (1D vessel name, 'inlet'/'outlet') -> module (name, vessel_type,
     #                BC_type), from the model parser (ModelParsers.split_0d_1d_vessel_array()); the values of the
     #                constant inflow, inlet pressure, outlet pressure and outflow BCs are their parameters
+    # material_modules_1d: 1D vessel name -> vessel_type of its vessel-property module (K_tube_<vessel>), from the model
+    #                      parser; the global constants of the wave speed laws of the material_prop_..._fromPWV modules
+    #                      are written into [model] (k1, k2, k3 for arteries, c0minV, c0maxV, r0minV, r0maxV for veins)
 
     config = ConfigParser(allow_no_value=True, delimiters=(':',)) # delimiters=('=', ':')
     config.optionxform = str  # keep keys case-sensitive
@@ -606,12 +637,25 @@ def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_
     # print(run_folder)
     
     # input.ini of the Python 1D solver (run1DBFmodel.py)
-    params = 'constant'
+    # params constant: the 1D solver uses for each vessel the mean of its proximal and distal reference radii (columns 4-5
+    # of the vessel file); params linear: a reference radius varying linearly from the proximal to the distal one
+    params = 'constant' # default
     # params = 'linear'
+    tapered = [vess[i]['name'] for i in range(len(vess)) if vess[i]['r_prox']!=vess[i]['r_dist']]
+    print(f"NOTE: params = {params} in [network] of {sim_init_file}: the 1D solver uses the mean of the proximal and distal "
+          "radii of each 1D vessel (vessel file); set params = linear for a reference radius varying linearly from one to "
+          f"the other{' (tapered 1D vessels: ' + ', '.join(tapered) + ')' if tapered else ''}.")
     nVar1D = 5 # area, flow, wall stiffness, reference area, external pressure (6 with gravity)
 
     # 'wallthickness' = 1, if vessel wall thickness to be computed; 'wallthickness' = 0, if provided in the vess file
-    wallthickness = 1
+    # Written as 0 if at least one 1D vessel has its wall thickness h_0 (> 0) in the vessel file: those with -1 get the
+    # same wall thickness from the 1D solver as with 1 (model.stiffnessParam() uses its ADAN law for h0 < 0).
+    givenH = [vess[i]['name'] for i in range(len(vess)) if vess[i]['h']>0.]
+    wallthickness = 0 if givenH else 1
+    if givenH:
+        print(f"NOTE: wallthickness = 0 in [network] of {sim_init_file}: wall thickness h_0 of the parameters for "
+              f"{len(givenH)} of the {len(vess)} 1D vessels ({', '.join(givenH)}); computed by the 1D solver (ADAN law) "
+              "for the others.")
     
     config['network'] = {
         'networkName': filename_prefix[:-3],
@@ -721,6 +765,56 @@ def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_
         'Pe': 0.0,
         'Pv': 6666.0
     }
+
+    # Wall stiffness of the 1D vessels with a material_prop_..._fromPWV module (no Young's modulus, Ee = -1 in the vessel
+    # file): the 1D solver computes it from the reference wave speed with the same laws (K = rho*c0^2/(m-n)), arteries
+    # c0^2 = 2/(3*rho)*(k_1*exp(k_2*r_0)+k_3) (Olufsen), veins c0 = c0_max-(c0_max-c0_min)*sqrt((r_0-r_min)/(r_max-r_min))
+    # (Mueller and Toro). Their constants (global parameters of the model) are written into [model]; if not written, the
+    # 1D solver uses its own defaults (model.model in the 1D solver).
+    fromPWV_laws = {
+        'arteries': (('material_prop_fromPWV', 'material_prop_visco_fromPWV'),
+                     # (name in the parameters, units, conversion factor to [g, cm, s], key in input.ini)
+                     (('k_1', 'J_per_m3', 1.0e+1, 'k1'), ('k_2', 'per_m', 1.0e-2, 'k2'), ('k_3', 'J_per_m3', 1.0e+1, 'k3'))),
+        'veins': (('material_prop_fromPWV_ven', 'material_prop_visco_fromPWV_ven'),
+                  (('c0_min', 'm_per_s', 1.0e+2, 'c0minV'), ('c0_max', 'm_per_s', 1.0e+2, 'c0maxV'),
+                   ('r_min', 'metre', 1.0e+2, 'r0minV'), ('r_max', 'metre', 1.0e+2, 'r0maxV'))),
+    }
+    material_modules_1d = material_modules_1d or {}
+    for kind, (module_types, constants) in fromPWV_laws.items():
+        vessels_law = [name for name, module_type in material_modules_1d.items() if module_type in module_types]
+        if not vessels_law:
+            continue
+        values = {}
+        for name, units, conv, key in constants:
+            rows = df_params.index[df_params["variable_name"] == name].tolist()
+            if len(rows) > 1:
+                sys.exit(f"generate1DPythonSimInitFile :: ERROR: multiple matches for parameter {name} in the parameters")
+            if len(rows) == 1:
+                if df_params.at[rows[0], 'units'] != units:
+                    sys.exit(f"generate1DPythonSimInitFile :: ERROR: parameter {name} of the wave speed law of the 1D "
+                             f"{kind} {', '.join(vessels_law)} has units {df_params.at[rows[0], 'units']}, not {units}")
+                values[key] = float(df_params.at[rows[0], 'value'])*conv
+        missing = [name for name, _, _, key in constants if key not in values]
+        if missing:
+            print(f"WARNING: parameters {', '.join(missing)} of the wave speed law of the material_prop_..._fromPWV modules "
+                  f"of the 1D {kind} {', '.join(vessels_law)} not found: the 1D solver uses its own default values for them.")
+        config['model'].update({key: str(value) for key, value in values.items()}) # as config[...] = {...} (read_dict)
+        print(f"NOTE: wave speed law of the 1D {kind} {', '.join(vessels_law)} (material_prop_..._fromPWV modules): "
+              f"{', '.join(f'{key} = {value}' for key, value in values.items()) or 'defaults of the 1D solver'} in [model] "
+              f"of {sim_init_file}.")
+    
+    # wall viscosity of the material_prop_visco_... modules (parameter K_m): not modelled by the 1D solver
+    Km_of = {vess[i]['name']: vess[i]['Km'] for i in range(len(vess))}
+    visco = [f"{name} (K_m = {Km_of[name]*1.0e-1} Js_per_m3)" for name, module_type in material_modules_1d.items()
+             if module_type.startswith('material_prop_visco') and Km_of.get(name, 0.)>0.]
+    if visco:
+        print(f"WARNING: wall viscosity of the material_prop_visco_... modules of the 1D vessels {', '.join(visco)} not "
+              "used: the 1D solver has no wall viscosity model, these 1D vessels are purely elastic.")
+    invPower = [name for name, module_type in material_modules_1d.items() if module_type=='material_prop_visco_fromPWV_invPower']
+    if invPower:
+        print(f"WARNING: 1D vessels {', '.join(invPower)} have a material_prop_visco_fromPWV_invPower module: the 1D solver "
+              "(alastruey tube law) does not have its inverse power law for the wave speed, and computes their wall "
+              "stiffness with its Olufsen law (k1, k2, k3 in [model]) instead.")
 
 
     config['ICs'] = {

@@ -565,6 +565,7 @@
         <variable name="l" public_interface="in" units="metre"/>
         <variable name="r_0" public_interface="in" units="metre"/>
         <variable name="hr_ratio" public_interface="in" units="dimensionless"/>
+        <variable name="h" public_interface="out" units="metre"/>
         <variable name="E" public_interface="in" units="J_per_m3"/>
         <variable name="K_m" public_interface="in" units="Js_per_m3"/>
         <variable name="Gamma" public_interface="out" units="Js_per_m3"/>
@@ -616,6 +617,15 @@
             </apply>
             <apply>
                 <eq/>
+                <ci>h</ci>
+                <apply>
+                    <times/>
+                    <ci>hr_ratio</ci>
+                    <ci>r_0</ci>
+                </apply>
+            </apply>
+            <apply>
+                <eq/>
                 <ci>K_tube_visco</ci>
                 <apply>
                     <divide/>
@@ -649,8 +659,8 @@
         <variable name="m_tube" public_interface="in" units="dimensionless"/>
         <variable name="n_tube" public_interface="in" units="dimensionless"/>
         <variable name="r_0" public_interface="in" units="metre"/>
-        <variable name="r0_max" public_interface="in" units="metre"/>
-        <variable name="r0_min" public_interface="in" units="metre"/>
+        <variable name="r_max" public_interface="in" units="metre"/>
+        <variable name="r_min" public_interface="in" units="metre"/>
         <variable name="c0_max" public_interface="in" units="m_per_s"/>
         <variable name="c0_min" public_interface="in" units="m_per_s"/>
         <variable name="c0" public_interface="out" units="m_per_s"/>
@@ -719,8 +729,8 @@
         <variable name="l" public_interface="in" units="metre"/>
         <variable name="r_0" public_interface="in" units="metre"/>
         <variable name="h" public_interface="out" units="metre"/>
-        <variable name="r0_max" public_interface="in" units="metre"/>
-        <variable name="r0_min" public_interface="in" units="metre"/>
+        <variable name="r_max" public_interface="in" units="metre"/>
+        <variable name="r_min" public_interface="in" units="metre"/>
         <variable name="c0_max" public_interface="in" units="m_per_s"/>
         <variable name="c0_min" public_interface="in" units="m_per_s"/>
         <variable name="c0" public_interface="out" units="m_per_s"/>

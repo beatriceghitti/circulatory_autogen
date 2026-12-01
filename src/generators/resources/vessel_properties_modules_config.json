@@ -314,8 +314,8 @@
       ["n_tube", "dimensionless", "access", "constant"],
       ["c0_max", "m_per_s", "no_access", "global_constant"],
       ["c0_min", "m_per_s", "no_access", "global_constant"],
-      ["r0_max", "metre", "no_access", "global_constant"],
-      ["r0_min", "metre", "no_access", "global_constant"]
+      ["r_max", "metre", "no_access", "global_constant"],
+      ["r_min", "metre", "no_access", "global_constant"]
     ]
   },
   {
@@ -361,8 +361,8 @@
       ["n_tube", "dimensionless", "access", "constant"],
       ["c0_max", "m_per_s", "no_access", "global_constant"],
       ["c0_min", "m_per_s", "no_access", "global_constant"],
-      ["r0_max", "metre", "no_access", "global_constant"],
-      ["r0_min", "metre", "no_access", "global_constant"]
+      ["r_max", "metre", "no_access", "global_constant"],
+      ["r_min", "metre", "no_access", "global_constant"]
     ]
   }
 ]
