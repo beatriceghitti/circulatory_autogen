@@ -212,14 +212,23 @@ int main(int argc, char* argv[]) {
             }
 
         } catch (const std::exception& e) {
-            std::cerr << "0d solver :: ERROR: " << e.what() << std::endl;
-            break;
+            // An error in the time step: abort the whole coupled job (non-zero exit code), instead of ending the time loop
+            // and telling the coupler that the 0d solver has completed it (finaliseCoupling() below), which would end the
+            // run normally if the error happens in the last time step. The results saved so far are kept.
+            std::cerr << "0d solver :: ERROR: at time " << time << ": " << e.what() << ". Aborting the coupled simulation." << std::endl;
+            model0d->closeOutputFiles();
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        } catch (...) {
+            std::cerr << "0d solver :: ERROR: at time " << time << ": unknown exception. Aborting the coupled simulation." << std::endl;
+            model0d->closeOutputFiles();
+            MPI_Abort(MPI_COMM_WORLD, 1);
         }
     }
 
     // close output file(s).
     model0d->closeOutputFiles();
-    // tell the coupler that the 0d solver has completed its time loop (this replaces closing the pipes).
+    // tell the coupler that the 0d solver has completed its time loop:
+    // only reached at the end time (an error in the time loop aborts the job above)
     model0d->finaliseCoupling();
     // free the memory.
     delete model0d;
