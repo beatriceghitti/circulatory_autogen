@@ -121,6 +121,13 @@ if [[ ! -f "$SOLVER1D" || ! -r "$SOLVER1D" ]]; then
     echo "launch_coupled_mpi :: Error: 1d solver $SOLVER1D (solver1d_path in $CONFIG) not found or not readable" >&2
     exit 1
 fi
+# the input file of the 1d solver (input.ini, written by the 1d generator with generate_1d: True in the user inputs).
+# A relative path is relative to the current folder, as for the 1d solver launched by mpirun below.
+if [[ ! -f "$INITFILE1D" || ! -r "$INITFILE1D" ]]; then
+    echo "launch_coupled_mpi :: Error: 1d solver input file $INITFILE1D (initFile_sim1d_path in $CONFIG) not found or not" \
+         "readable: generate the 1d input files (generate_1d: True in the user inputs), or correct the path" >&2
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------------------------------
 # MPI check: all the programs must use the same MPI (implementation and version). With different
