@@ -339,6 +339,22 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
                              f"or a boundary condition, but this end has no 1d-0d connection (check that the 1D vessel array and the "
                              f"1d-0d connections come from the same model)")
 
+    def add_1d_junction_node(iN, iV, side):
+        """
+        Creates node iN as a 1D junction (code N > 1: N 1D vessels) with all the 1D vessel ends at the node of the end
+        (iV, side) of vessel iV (side 0: inlet, 1: outlet), found by node_ends() as for the nodes with a 1d-0d connection.
+        It comes after check_1d_junction(), which checks that these ends form a 1D junction.
+        """
+        ends = node_ends(iV, side)
+        for (iB, sideB) in ends:
+            vess[iB]['n1' if sideB == 0 else 'n2'] = iN
+        nodes[iN] = {'id' : iN, 'type' : len(ends), 'vess_list' : sorted(iB for (iB, sideB) in ends)} # code N>1: 1D junction with N vessels
+        # all the vessels start (or all end) at the junction: possible, but often a vessel listed in the wrong direction
+        if all(sideB == side for (iB, sideB) in ends):
+            print(f"NOTE: the {len(ends)} 1D vessels at the 1D junction node {iN} "
+                  f"({', '.join(vess[iB]['name'] for (iB, sideB) in ends)}) all {'start' if side == 0 else 'end'} at it: "
+                  "check their directions (inp_vessels/out_vessels) in the vessel array")
+
     # every 1D vessel listed by another 1D vessel (in inp_vessels or out_vessels) must list it back: two 1D vessels share
     # a node only when they list each other (see node_ends())
     for k in range(nV):
@@ -387,73 +403,7 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
                 else:
                     # 1D junction: stops with an error if the vessel ends at this node do not form one (see check_1d_junction())
                     check_1d_junction(iV, 0)
-
-                    idVJ_list = [iV]
-                    nameVJ_list = [nameV]
-                    sideVJ_list = [-1]
-                    for j in range(len(inp_vess)):
-                        nameV2 = inp_vess[j]
-                        iV2 = [kk for kk in range(nV) if vess[kk]['name']==nameV2][0] # a 1D vessel (see check_1d_junction())
-                        nameVJ_list.append(nameV2)
-                        idVJ_list.append(iV2)
-
-                    for j in range(len(inp_vess)):
-                        search_vess = inp_vess[j]
-                        for k in range(nV):
-                            nameV2 = vess[k]['name']
-                            inp_vess2 = df_vess.at[k,'inp_vessels']
-                            out_vess2 = df_vess.at[k,'out_vessels']
-                            if nameV2 == search_vess: 
-                                for h in range(len(nameVJ_list)):
-                                    if (nameVJ_list[h]!=nameV2 and nameVJ_list[h] in inp_vess2):
-                                        vess[k]['n1'] = iN
-
-                                        for p in range(len(inp_vess2)):
-                                            nameV3 = inp_vess2[p]
-                                            iV3 = [kk for kk in range(nV) if vess[kk]['name']==nameV3][0]
-                                            if nameV3 not in nameVJ_list:
-                                                inp_vess3 = df_vess.at[iV3,'inp_vessels']
-                                                out_vess3 = df_vess.at[iV3,'out_vessels']
-                                                if any(x in nameVJ_list for x in inp_vess3):
-                                                    vess[iV3]['n1'] = iN
-                                                elif any(x in nameVJ_list for x in out_vess3):
-                                                    vess[iV3]['n2'] = iN
-                                                nameVJ_list.append(nameV3)
-                                                idVJ_list.append(iV3)  
-                                        
-                                        sideVJ_list.append(-1)
-                                        break
-                                    
-                                    elif (nameVJ_list[h]!=nameV2 and nameVJ_list[h] in out_vess2):
-                                        vess[k]['n2'] = iN
-                                        
-                                        for p in range(len(out_vess2)):
-                                            nameV3 = out_vess2[p]
-                                            iV3 = [kk for kk in range(nV) if vess[kk]['name']==nameV3][0]
-                                            if nameV3 not in nameVJ_list:
-                                                inp_vess3 = df_vess.at[iV3,'inp_vessels']
-                                                out_vess3 = df_vess.at[iV3,'out_vessels']
-                                                if any(x in nameVJ_list for x in inp_vess3):
-                                                    vess[iV3]['n1'] = iN
-                                                elif any(x in nameVJ_list for x in out_vess3):
-                                                    vess[iV3]['n2'] = iN
-                                                nameVJ_list.append(nameV3)
-                                                idVJ_list.append(iV3)
-                                        
-                                        sideVJ_list.append(1)
-                                        break
-                                break
-                    
-                    nVJ = len(idVJ_list)
-                    idVJ_list.sort()
-                    nodes[iN] = {'id' : iN, 'type' : nVJ, 'vess_list' : idVJ_list} # code N>1: 1D junction with N vessels
-                    if nVJ==2:
-                        if sideVJ_list[0]==sideVJ_list[1]:
-                            print(idVJ_list,sideVJ_list)
-                    elif nVJ==3:
-                        if sideVJ_list[0]==sideVJ_list[1] and sideVJ_list[0]==sideVJ_list[2]:
-                            print(idVJ_list,sideVJ_list)
-                    # print("fully 1d junction node:",iN,nVJ,idVJ_list,sideVJ_list)
+                    add_1d_junction_node(iN, iV, 0)
                     iN +=1
             
         if n2==-1:
@@ -484,73 +434,7 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
                 else:
                     # 1D junction: stops with an error if the vessel ends at this node do not form one (see check_1d_junction())
                     check_1d_junction(iV, 1)
-
-                    idVJ_list = [iV]
-                    nameVJ_list = [nameV]
-                    sideVJ_list = [1]
-                    for j in range(len(out_vess)):
-                        nameV2 = out_vess[j]
-                        iV2 = [kk for kk in range(nV) if vess[kk]['name']==nameV2][0] # a 1D vessel (see check_1d_junction())
-                        nameVJ_list.append(nameV2)
-                        idVJ_list.append(iV2)
-
-                    for j in range(len(out_vess)):
-                        search_vess = out_vess[j]
-                        for k in range(nV):
-                            nameV2 = vess[k]['name']
-                            inp_vess2 = df_vess.at[k,'inp_vessels']
-                            out_vess2 = df_vess.at[k,'out_vessels']
-                            if nameV2 == search_vess: 
-                                for h in range(len(nameVJ_list)):
-                                    if (nameVJ_list[h]!=nameV2 and nameVJ_list[h] in inp_vess2):
-                                        vess[k]['n1'] = iN
-                                        
-                                        for p in range(len(inp_vess2)):
-                                            nameV3 = inp_vess2[p]
-                                            iV3 = [kk for kk in range(nV) if vess[kk]['name']==nameV3][0]
-                                            if nameV3 not in nameVJ_list:
-                                                inp_vess3 = df_vess.at[iV3,'inp_vessels']
-                                                out_vess3 = df_vess.at[iV3,'out_vessels']
-                                                if any(x in nameVJ_list for x in inp_vess3):
-                                                    vess[iV3]['n1'] = iN
-                                                elif any(x in nameVJ_list for x in out_vess3):
-                                                    vess[iV3]['n2'] = iN
-                                                nameVJ_list.append(nameV3)
-                                                idVJ_list.append(iV3)
-                                        
-                                        sideVJ_list.append(-1)
-                                        break
-                                    
-                                    elif (nameVJ_list[h]!=nameV2 and nameVJ_list[h] in out_vess2):
-                                        vess[k]['n2'] = iN
-
-                                        for p in range(len(out_vess2)):
-                                            nameV3 = out_vess2[p]
-                                            iV3 = [kk for kk in range(nV) if vess[kk]['name']==nameV3][0]
-                                            if nameV3 not in nameVJ_list:
-                                                inp_vess3 = df_vess.at[iV3,'inp_vessels']
-                                                out_vess3 = df_vess.at[iV3,'out_vessels']
-                                                if any(x in nameVJ_list for x in inp_vess3):
-                                                    vess[iV3]['n1'] = iN
-                                                elif any(x in nameVJ_list for x in out_vess3):
-                                                    vess[iV3]['n2'] = iN
-                                                nameVJ_list.append(nameV3)
-                                                idVJ_list.append(iV3)
-                                        
-                                        sideVJ_list.append(1)
-                                        break
-                                break
-                    
-                    nVJ = len(idVJ_list)
-                    idVJ_list.sort()
-                    nodes[iN] = {'id' : iN, 'type' : nVJ, 'vess_list' : idVJ_list} # code N>1: 1D junction with N vessels
-                    if nVJ==2:
-                        if sideVJ_list[0]==sideVJ_list[1]:
-                            print(idVJ_list,sideVJ_list)
-                    elif nVJ==3:
-                        if sideVJ_list[0]==sideVJ_list[1] and sideVJ_list[0]==sideVJ_list[2]:
-                            print(idVJ_list,sideVJ_list)
-                    # print("fully 1d junction node:",iN,nVJ,idVJ_list,sideVJ_list)
+                    add_1d_junction_node(iN, iV, 1)
                     iN +=1
 
             

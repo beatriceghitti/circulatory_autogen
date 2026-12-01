@@ -62,6 +62,7 @@ int main(int argc, char* argv[]) {
     // The arguments of main0d (-coupled, -ODEsolver, -T0, ...) are not PETSc options: they are not passed to PETSc, which
     // would otherwise warn at the end that they were not used. PETSc options can be given in the environment variable
     // PETSC_OPTIONS (e.g. export PETSC_OPTIONS="-ts_monitor" before launch_coupled_mpi.bash).
+    // Currently, all the PETSc settings are made in the generated code (model0d.cc) in the function Model0d::set_ode_solver().
     // ierr = PetscInitialize(NULL, NULL, NULL, NULL);
     // if (ierr != PETSC_SUCCESS) { std::cerr << "0d solver :: ERROR: PetscInitialize failed with error code " << ierr << std::endl; MPI_Abort(MPI_COMM_WORLD, 1); }
     // std::cout << "0d solver :: PETSc initialization complete : " << ierr << std::endl;
