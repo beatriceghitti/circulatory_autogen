@@ -72,6 +72,11 @@ class CSV0DModelParser(object):
 
         vessels_df_0d = vessels_df_0d.reset_index(drop=True)
         vessels_df_1d = vessels_df_1d.reset_index(drop=True)
+        if vessels_df_1d.empty:
+            print(f"split_0d_1d_vessel_array :: ERROR: couple_to_1d is True in the user inputs, but the vessel array "
+                  f"{self.vessel_filename} has no 1D vessel (vessel_type FV1D_vessel): add the 1D vessels, or set "
+                  "couple_to_1d: False for a 0D model")
+            sys.exit(1)
         #XXX Bea: I think I need the code below for compatibility with Finbar's original code
         # where he was assuming that the names of 1d vessels connected to 0d modules were always of format "FV1D_#", or "FV1D_##", or "FV1D_###", etc
         # but still, I dont think this would always work
@@ -467,6 +472,16 @@ class CSV0DModelParser(object):
             conn["vess0d_idx"] = position_0d[conn.pop("vess0d_name")]
 
         print(f"Number of one-to-one 1D-0D connections: {N1d0d}")
+        if N1d0d == 0:
+            # the coupled solvers need at least one: the 0d solver sends the times of its evaluations (and, with no
+            # connection at all, its time steps) with the values of the one-to-one connections
+            print(f"split_0d_1d_vessel_array :: ERROR: no 0D module is coupled to a 1D vessel in {self.vessel_filename} "
+                  "(every end of the 1D vessels is a 1D junction or a boundary condition of the 1D solver). NOTE: a coupled "
+                  "model without one-to-one 1D-0D connections (with no connection at all, or only global ones such as "
+                  "the volume sum) is not implemented yet: couple at least one 0D module to the inlet or outlet of a 1D "
+                  "vessel")
+            sys.exit(1)
+        N1d0d_one_to_one = N1d0d
         
         # Then, add 'global' connections, such as the one for volume sum
         # here we could add other 'special' global connections
@@ -488,7 +503,7 @@ class CSV0DModelParser(object):
                                                     "port_volume_sum": 1}
                 N1d0d += 1
         
-        print(f"Number of global 1D-0D connections: {N1d0d}")
+        print(f"Number of global 1D-0D connections: {N1d0d - N1d0d_one_to_one}")
         # if N1d0d>0:
         #     print(self.conn_1d_0d_info)
         
