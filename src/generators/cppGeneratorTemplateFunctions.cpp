@@ -1,32 +1,53 @@
 /* Functions for index-name mapping of states and variables */
+std::vector<std::string> moduleNames(const Model0d::VariableInfo states[], size_t nStates,
+                                     const Model0d::VariableInfo variables[], size_t nVariables)
+{
+    /*
+    Names of the modules of the model, from the components "<module>_module" of its states and variables (so also the
+    modules without states), for generateHeaderKey().
+    */
+    const std::string mod_suffix = "_module";
+    std::vector<std::string> modules;
+    auto addModule = [&](const Model0d::VariableInfo& info) {
+        std::string m = std::string(info.component);
+        if (m.size() > mod_suffix.size() && m.compare(m.size() - mod_suffix.size(), mod_suffix.size(), mod_suffix) == 0) {
+            m.erase(m.size() - mod_suffix.size());
+            if (std::find(modules.begin(), modules.end(), m) == modules.end()) modules.push_back(m);
+        }
+    };
+    for (size_t i = 0; i < nStates; ++i) addModule(states[i]);
+    for (size_t i = 0; i < nVariables; ++i) addModule(variables[i]);
+    return modules;
+}
+
 std::string generateHeaderKey(const Model0d::VariableInfo& info, const std::vector<std::string>& modules)
 {
     /*
-    Replicates the logic in openOutputFiles to generate the exact string used in the output file headers.
+    Name "<module>/<name>" of a state or variable in the headers of the output files: used both to write them
+    (openOutputFiles) and to read them (loadFromFile), so that the names always match.
+    modules: the modules of the model (moduleNames()).
     */
     std::string mod_suffix = "_module";
     std::string mod_name = std::string(info.component);
     std::string var_name = std::string(info.name);
 
-    // Handle "parameters" component specifically (for EXTERNAL variable type only)
+    // Variables of the "parameters" component (e.g. the values received from the 1d solver): CA names them
+    // "<name>_<module>", so their module is the longest module name M such that the variable name ends with "_M". It is
+    // not the first module whose name appears in it: v_in_leg_L_T is a variable of leg_L_T, not of leg_L, and
+    // v_in_terminal_10 one of terminal_10, not of terminal_1. Without such a module: "parameters/<name>".
     if (mod_name == "parameters") {
         std::string detected_mod = "";
         for (const auto& m : modules) {
-            if (var_name.find(m) != std::string::npos) {
+            const std::string var_suffix = "_" + m;
+            if (m.size() > detected_mod.size() && var_name.size() > var_suffix.size()
+                && var_name.compare(var_name.size() - var_suffix.size(), var_suffix.size(), var_suffix) == 0) {
                 detected_mod = m;
-                break;
             }
         }
-        
         if (!detected_mod.empty()) {
-            std::string var_suffix = "_" + detected_mod;
-            size_t pos = var_name.rfind(var_suffix);
-            if (pos != std::string::npos && pos == var_name.size() - var_suffix.size()) {
-                var_name.erase(pos);
-            }
-            return detected_mod + "/" + var_name;
+            return detected_mod + "/" + var_name.substr(0, var_name.size() - detected_mod.size() - 1);
         }
-        return "parameters/" + var_name; // Fallback
+        return "parameters/" + var_name;
     }
 
     // Handle standard modules (strip _module)
@@ -82,32 +103,15 @@ void Model0d::openOutputFiles(std::string outDir)
         exit(1);
     }
 
-    int count = 0;
-    std::vector<std::string> modules_list_tmp;
+    // column names "<module>/<name>[units]": the names are those that loadFromFile() reads (see generateHeaderKey())
+    const std::vector<std::string> modules = moduleNames(STATE_INFO, STATE_COUNT, VARIABLE_INFO, VARIABLE_COUNT);
     std::string mod_suffix = "_module";
+    int count = 0;
     outFileStates << "# 0: t[s]; ";
     for (size_t i = 0; i < STATE_COUNT; ++i) {
-        std::string mod_name;
-        std::string state_name;
-        std::string units;
-
         idx_states_to_output.push_back(i);
-        
-        mod_name = std::string(STATE_INFO[i].component);
-        size_t pos = mod_name.rfind(mod_suffix);
-        if (pos != std::string::npos && pos == mod_name.size() - mod_suffix.size()) {
-            mod_name.erase(pos);
-            if (std::find(modules_list_tmp.begin(), modules_list_tmp.end(), mod_name) == modules_list_tmp.end()) {
-                modules_list_tmp.push_back(mod_name);
-            }
-        }
-        state_name = std::string(STATE_INFO[i].name);
-        units = std::string(STATE_INFO[i].units);
-        std::string state_string = std::to_string(count+1) + ": " 
-                                    + mod_name + "/" 
-                                    + state_name + "[" 
-                                    + units + "]; ";
-        outFileStates << state_string;
+        outFileStates << std::to_string(count+1) + ": " + generateHeaderKey(STATE_INFO[i], modules) + "["
+                         + std::string(STATE_INFO[i].units) + "]; ";
         count++;
     }
     outFileStates << std::endl;
@@ -118,47 +122,14 @@ void Model0d::openOutputFiles(std::string outDir)
     for (size_t i = 0; i < VARIABLE_COUNT; ++i) {
     
         if (VARIABLE_INFO[i].type == EXTERNAL || VARIABLE_INFO[i].type == ALGEBRAIC){
-        
-            std::string mod_name;
-            std::string var_name;
-            std::string units;
-
-            if (std::string(VARIABLE_INFO[i].component)=="parameters"){
-                var_name = std::string(VARIABLE_INFO[i].name);
-                for (size_t j = 0; j < modules_list_tmp.size(); ++j) {
-                    if (var_name.find(modules_list_tmp[j]) != std::string::npos) {
-                        mod_name = modules_list_tmp[j];
-                        break;
-                    }
-                }
-                std::string var_suffix = "_"+mod_name;
-                size_t pos = var_name.rfind(var_suffix);
-                if (pos != std::string::npos && pos == var_name.size() - var_suffix.size()) {
-                    var_name.erase(pos);
-                }
-                units = std::string(VARIABLE_INFO[i].units);
-                std::string var_string = std::to_string(count+1) + ": " 
-                                        + mod_name + "/" 
-                                        + var_name + "[" 
-                                        + units + "]; ";
-                outFileVars << var_string;
+            // the variables of the "parameters" component and of the modules (components "<module>_module")
+            std::string component = std::string(VARIABLE_INFO[i].component);
+            size_t pos = component.rfind(mod_suffix);
+            if (component == "parameters" || (pos != std::string::npos && pos == component.size() - mod_suffix.size())) {
+                outFileVars << std::to_string(count+1) + ": " + generateHeaderKey(VARIABLE_INFO[i], modules) + "["
+                               + std::string(VARIABLE_INFO[i].units) + "]; ";
                 idx_vars_to_output.push_back(i);
                 count++;
-            } else{
-                mod_name = std::string(VARIABLE_INFO[i].component);
-                size_t pos = mod_name.rfind(mod_suffix);
-                if (pos != std::string::npos && pos == mod_name.size() - mod_suffix.size()) {
-                    mod_name.erase(pos); 
-                    var_name = std::string(VARIABLE_INFO[i].name);
-                    units = std::string(VARIABLE_INFO[i].units);
-                    std::string var_string = std::to_string(count+1) + ": " 
-                                            + mod_name + "/" 
-                                            + var_name + "[" 
-                                            + units + "]; ";
-                    outFileVars << var_string;
-                    idx_vars_to_output.push_back(i);
-                    count++;
-                }
             }
         }
     }
@@ -183,17 +154,8 @@ void Model0d::loadFromFile(const std::string& filename, double* targetArray,
     std::string headerLine;
     if (!std::getline(file, headerLine)) fail("the file is empty");
 
-    // Build the list of all modules for parameter mapping
-    std::vector<std::string> modules;
-    std::string mod_suffix = "_module";
-    for (size_t i = 0; i < STATE_COUNT; ++i) {
-        std::string m = std::string(STATE_INFO[i].component);
-        size_t pos = m.rfind(mod_suffix);
-        if (pos != std::string::npos) {
-            m.erase(pos);
-            if (std::find(modules.begin(), modules.end(), m) == modules.end()) modules.push_back(m);
-        }
-    }
+    // modules of the model, to name the variables of the "parameters" component as openOutputFiles() does
+    const std::vector<std::string> modules = moduleNames(STATE_INFO, STATE_COUNT, VARIABLE_INFO, VARIABLE_COUNT);
 
     // Build Lookup Map
     std::map<std::string, int> lookup;
