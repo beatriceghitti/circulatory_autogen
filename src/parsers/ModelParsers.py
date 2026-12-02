@@ -56,8 +56,24 @@ class CSV0DModelParser(object):
         sys.exit(1)
 
     def split_0d_1d_vessel_array(self):
-        vessels_df = pd.read_csv(self.vessel_filename, header=0, dtype=str, skipinitialspace=True) #, na_filter=False)
-        vessels_df = vessels_df.fillna('')
+        # read as the 0d vessel array is read (get_data_as_dataframe_multistrings() in PrimitiveParsers.py): the spaces
+        # around the column names and the values are ignored, and so is a comma at the end of the rows (index_col=False)
+        vessels_df = pd.read_csv(self.vessel_filename, header=0, dtype=str, na_filter=False, index_col=False)
+        vessels_df = vessels_df.fillna('') # fields missing at the end of a row
+        vessels_df = vessels_df.rename(columns=lambda x: x.strip())
+        vessels_df = vessels_df.apply(lambda column: column.str.strip())
+        missing_columns = [c for c in ('name', 'BC_type', 'vessel_type', 'inp_vessels', 'out_vessels') if c not in vessels_df.columns]
+        if missing_columns:
+            print(f"split_0d_1d_vessel_array :: ERROR: the vessel array {self.vessel_filename} has no column "
+                  f"{', '.join(missing_columns)} (its columns: {', '.join(vessels_df.columns)})")
+            sys.exit(1)
+
+        def append_row(df, name, BC_type, vessel_type, inp_vessels, out_vessels):
+            # new row of a vessel array, by column name: the other columns of the vessel array (if any) are kept, empty
+            row = {column: '' for column in df.columns}
+            row.update({'name': name, 'BC_type': BC_type, 'vessel_type': vessel_type, 'inp_vessels': inp_vessels,
+                        'out_vessels': out_vessels})
+            df.loc[len(df)] = pd.Series(row)
         
         vessels_rows_0d = []
         vessels_rows_1d = []
@@ -82,11 +98,13 @@ class CSV0DModelParser(object):
         # but still, I dont think this would always work
         # I think my code should now be more general, as it doesnt require 1D FV vessel names to be of that specific format
         # i.e., no need of a numeric index at the end of the vessel name
-        if vessels_df_1d.at[0,'name'].startswith('FV1D_') and len(re.findall(r'\d+$', vessels_df_1d.at[0,'name'])):    
-            # extract numeric suffix and convert to int
-            vessels_df_1d['order'] = vessels_df_1d['name'].str.extract(r'_(\d+)$').astype(int)
+        # Only when all the 1d vessels are named FV1D_<n>: they are then ordered by n. Otherwise (e.g. FV1D_1 together with
+        # vessels with other names), they keep the order of the vessel array.
+        fv1d_numbers = vessels_df_1d['name'].str.extract(r'^FV1D_(\d+)$')[0]
+        if fv1d_numbers.notna().all():
+            vessels_df_1d['order'] = fv1d_numbers.astype(int)
             # sort by numeric suffix
-            vessels_df_1d = vessels_df_1d.sort_values('order').drop(columns='order').reset_index(drop=True)
+            vessels_df_1d = vessels_df_1d.sort_values('order', kind='stable').drop(columns='order').reset_index(drop=True)
         
         
         #XXX Deal with volume_sum module (if present)
@@ -109,7 +127,7 @@ class CSV0DModelParser(object):
             N1d = vessels_df_1d.shape[0]
             if N1d>0:
                 name_BVsumTot =  vessels_df_0d.at[idxBVsumTot,"name"]
-                vessels_df_0d.loc[len(vessels_df_0d)] = ['volume_sum_1D', 'nn', 'FV1D_volume_sum', '', name_BVsumTot]
+                append_row(vessels_df_0d, 'volume_sum_1D', 'nn', 'FV1D_volume_sum', '', name_BVsumTot)
 
                 for k in range(len(idxBVsum_list)):
                     idxBVsum = idxBVsum_list[k]
@@ -161,7 +179,7 @@ class CSV0DModelParser(object):
             N1d = vessels_df_1d.shape[0]
             if N1d>0:
                 name_BVsum =  vessels_df_0d.at[idxBVsum,"name"]
-                vessels_df_0d.loc[len(vessels_df_0d)] = ['volume_sum_1D', 'nn', 'FV1D_volume_sum', '', name_BVsum]
+                append_row(vessels_df_0d, 'volume_sum_1D', 'nn', 'FV1D_volume_sum', '', name_BVsum)
 
                 inp_vess_BVsum =  vessels_df_0d.at[idxBVsum,"inp_vessels"].split()
                 inp_vess_BVsum_new = []
@@ -190,8 +208,8 @@ class CSV0DModelParser(object):
 
         # Vessel-property modules of the 1d vessels (vessel_type material_prop_..., e.g. K_tube_<vessel>): the tube law of a
         # 1d vessel is managed by the 1d solver, which takes its wall properties from the parameters of the module
-        # K_tube_<vessel> (E_K_tube_<vessel>, h_0_K_tube_<vessel>, K_m_K_tube_<vessel>, see Python1DModelFilesGenerator.py),
-        # and from the global constants of its wave speed law for a material_prop_..._fromPWV module (see
+        # K_tube_<vessel> (E_K_tube_<vessel> and h_0_K_tube_<vessel>, see Python1DModelFilesGenerator.py; its wall viscosity
+        # K_m_K_tube_<vessel> is not used, the 1d solver has no wall viscosity model), and from the global constants of its wave speed law for a material_prop_..._fromPWV module (see
         # generate1DPythonSimInitFile()). This module is
         # removed from the vessel lists and from the 0d model, and must be named K_tube_<vessel>, in the out_vessels of
         # the vessel, with BC_type nn and the vessel as inp_vessels. Recognised by its name (K_tube_...) or by its
@@ -227,7 +245,7 @@ class CSV0DModelParser(object):
                     if problems:
                         print(f"ERROR :: {name} (vessel_type {rows['vessel_type'].iloc[0]}) is a vessel-property module of 1D "
                               f"vessel {vess1d}, whose wall properties the 1D solver takes from the parameters "
-                              f"E_K_tube_{vess1d} and K_m_K_tube_{vess1d}: {'; '.join(problems)}. Check your vessel array file.")
+                              f"E_K_tube_{vess1d} and h_0_K_tube_{vess1d}: {'; '.join(problems)}. Check your vessel array file.")
                         sys.exit(1)
                     print(f"WARNING: found {name} module coupled to FV1D_vessel {vess1d}. Removing it for now as tube law of 1D vessels is completely managed in 1D model solver.")
                     vessel_property_modules_to_drop.append(name)
@@ -352,11 +370,11 @@ class CSV0DModelParser(object):
                                             found_idx1d = j
                                             break
                                     if found_idx1d == -1:
-                                        vessels_df_0d.loc[len(vessels_df_0d)] = [vess1d,
-                                                                                BC_type_1d,
-                                                                                vessels_df_1d.at[i,"vessel_type"],
-                                                                                vessels_df_1d.at[i,"inp_vessels"],
-                                                                                '']
+                                        append_row(vessels_df_0d, vess1d,
+                                                   BC_type_1d,
+                                                   vessels_df_1d.at[i,"vessel_type"],
+                                                   vessels_df_1d.at[i,"inp_vessels"],
+                                                   '')
                                     else:
                                         if vessels_df_0d.at[found_idx1d,"inp_vessels"]=='':
                                             vessels_df_0d.at[found_idx1d,"inp_vessels"] = vessels_df_1d.at[i,"inp_vessels"]
@@ -436,11 +454,11 @@ class CSV0DModelParser(object):
                                             found_idx1d = j
                                             break
                                     if found_idx1d == -1:
-                                        vessels_df_0d.loc[len(vessels_df_0d)] = [vessels_df_1d.at[i,"name"],
-                                                                                BC_type_1d,
-                                                                                vessels_df_1d.at[i,"vessel_type"],
-                                                                                '',
-                                                                                vessels_df_1d.at[i,"out_vessels"]]
+                                        append_row(vessels_df_0d, vessels_df_1d.at[i,"name"],
+                                                   BC_type_1d,
+                                                   vessels_df_1d.at[i,"vessel_type"],
+                                                   '',
+                                                   vessels_df_1d.at[i,"out_vessels"])
                                     else:
                                         if vessels_df_0d.at[found_idx1d,"out_vessels"]=='':
                                             vessels_df_0d.at[found_idx1d,"out_vessels"] = vessels_df_1d.at[i,"out_vessels"]
