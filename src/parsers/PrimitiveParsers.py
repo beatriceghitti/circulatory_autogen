@@ -549,10 +549,12 @@ class CSVFileParser(object):
         :param filename: filename of CSV file
         :param has_header: If CSV file has a header
         '''
+        # index_col=False: a comma at the end of the rows is ignored (otherwise pandas would take the first column as
+        # the index of the rows, and shift the others)
         if( has_header ):
-            csv_dataframe = pd.read_csv(filename, dtype=str, na_filter=False)
+            csv_dataframe = pd.read_csv(filename, dtype=str, na_filter=False, index_col=False)
         else:
-            csv_dataframe = pd.read_csv(filename, dtype=str, header=None, na_filter=False)
+            csv_dataframe = pd.read_csv(filename, dtype=str, header=None, na_filter=False, index_col=False)
 
         csv_dataframe = csv_dataframe.rename(columns=lambda x: x.strip())
         # Ensure object dtype so list-like assignments are allowed (pandas >=2.0 uses StringArray)
