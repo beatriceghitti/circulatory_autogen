@@ -205,12 +205,41 @@ public:
 
         std::string fileJson = inputFold+networkName+"_coupler1d0d.json";
         connectionsFile = fileJson;
-        std::string dataJson = auxFun.readJsonFromFile(fileJson);
-        if (dataJson.empty()) {
+        // connections file, written at generation: {"1": {"vess1d_idx": 1, ...}, "2": {...}, ...}, with integer values only
+        std::ifstream connFile(fileJson);
+        if (!connFile.is_open()) {
             throw std::runtime_error("Coupler1d0d::init() : could not read 1d-0d connections file " + fileJson);
         }
-
-        std::map<std::string, std::map<std::string, int>> pipe_1d_0d_info = auxFun.deserializeFromJson(dataJson);
+        json connJson;
+        try {
+            connFile >> connJson;
+        } catch (const std::exception& e) {
+            throw std::runtime_error("Coupler1d0d::init() : 1d-0d connections file " + fileJson + " is not valid JSON ("
+                                     + e.what() + "): regenerate the model");
+        }
+        if (!connJson.is_object()) {
+            throw std::runtime_error("Coupler1d0d::init() : 1d-0d connections file " + fileJson + " must contain the "
+                                     "connections as {\"1\": {...}, \"2\": {...}, ...}: regenerate the model");
+        }
+        std::map<std::string, std::map<std::string, int>> pipe_1d_0d_info;
+        for (auto conn = connJson.begin(); conn != connJson.end(); ++conn) {
+            if (!conn.value().is_object()) {
+                throw std::runtime_error("Coupler1d0d::init() : connection \"" + conn.key() + "\" of " + fileJson
+                                         + " is not a set of fields {\"vess1d_idx\": ..., ...}: regenerate the model");
+            }
+            std::map<std::string, int>& fields = pipe_1d_0d_info[conn.key()];
+            for (auto field = conn.value().begin(); field != conn.value().end(); ++field) {
+                // integers only (indexes and flags): a decimal value, a string, true/false or null is an error
+                const json& value = field.value();
+                if (!value.is_number_integer() || value.get<double>() < std::numeric_limits<int>::min()
+                    || value.get<double>() > std::numeric_limits<int>::max()) {
+                    throw std::runtime_error("Coupler1d0d::init() : connection \"" + conn.key() + "\" of " + fileJson
+                                             + ": the value " + value.dump() + " of " + field.key()
+                                             + " is not an integer: regenerate the model");
+                }
+                fields[field.key()] = value.get<int>();
+            }
+        }
         N1d0dTot = pipe_1d_0d_info.size();
         N1d0d = 0;
         N1d0dGlobal = 0;
@@ -245,6 +274,16 @@ public:
             }
             std::vector<double> row = coupling_connection_row(conn->second);
             connTable.insert(connTable.end(), row.begin(), row.end());
+        }
+        // At least one one-to-one connection (also checked at generation): without one, the 0d solver does not send the
+        // times of its evaluations (TAG_DT, sent with the values of the one-to-one connections), which the 1d solver
+        // needs, and without any connection not even its time steps (TAG_DT_STEP)
+        if (N1d0d == 0) {
+            throw std::runtime_error("Coupler1d0d::init() : no one-to-one 1d-0d connection (between a 1d vessel end and a 0d "
+                                     "module) in " + fileJson + " (" + std::to_string(N1d0dGlobal) + " global connections). "
+                                     "NOTE: a coupled model with only global connections (e.g. volume sum), or with no "
+                                     "connection, is not implemented yet: regenerate the model with at least one 0d module "
+                                     "coupled to a 1d vessel");
         }
         std::cout << "Coupler1d0d :: 1d-0d connections file : " << fileJson << std::endl;
         std::cout << "Coupler1d0d :: ODE solver : " << ODEsolver << (petscSolver.empty() ? "" : " (" + petscSolver + ")")
