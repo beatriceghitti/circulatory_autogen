@@ -80,10 +80,14 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
 
         #XXX TODO improve this code below to differentiate between arterial and venous vessels, 
         # assuming that we do not have a 'vessel_type' in the CA vessel array file that can tell us this information
-        if nameV.startswith(("A_","a_")) or any(sub in nameV for sub in ("art", "Art", "aort", "Aort")):
+        if nameV.startswith(("A_","a_")):
             vess[i]['type'] = 1 # artery
-        elif nameV.startswith(("V_","v_")) or any(sub in nameV for sub in ("ven", "Ven", "vein", "Vein")):
+        elif nameV.startswith(("V_","v_")):
             vess[i]['type'] = 0 # vein
+        elif any(sub in nameV for sub in ("ven", "Ven", "vein", "Vein")):
+            vess[i]['type'] = 0 # vein
+        elif any(sub in nameV for sub in ("art", "Art", "aort", "Aort")):
+            vess[i]['type'] = 1 # artery
         else:
             print(f"WARNING: art/ven type couldn't be determined for vessel {nameV}. Add it manually.")
             
@@ -736,11 +740,14 @@ def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_
     idxs_nIn = []
     nOut = 0
     idxs_nOut = []
+    # inlet BCs: code 0 (inflow), 1 (inlet pressure);
+    # outlet BCs: code -1 (outlet pressure), -2 (outflow), 
+    # (the codes written by generate1DPythonModelFiles())
     for i in range(len(nodes)):
         if (nodes[i]['type']==0 or nodes[i]['type']==1):
             nIn +=1
             idxs_nIn.append(nodes[i]['id'])
-        elif (nodes[i]['type']==-1 or nodes[i]['type']==-3 or nodes[i]['type']==-4):
+        elif (nodes[i]['type']==-1 or nodes[i]['type']==-2):
             nOut +=1
             idxs_nOut.append(nodes[i]['id'])
 
