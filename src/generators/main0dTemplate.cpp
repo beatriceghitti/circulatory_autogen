@@ -223,7 +223,7 @@ int main(int argc, char* argv[]) {
             model0d->solveOneStep(dtLoc);
 
             it++;
-            time = model0d->voi; // time already rounded within model0d->solveOneStepCVODE() / model0d->solveOneStepExpl() function
+            time = model0d->voi; // time already rounded within model0d->solveOneStep() (roundTime())
             // time = std::round(time / tolTime) * tolTime;
 
             saveResTime = 0;

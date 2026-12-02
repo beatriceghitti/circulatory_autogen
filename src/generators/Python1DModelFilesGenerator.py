@@ -202,7 +202,9 @@ def generate1DPythonModelFiles(df_vess, df_params, vess_file, nodes_file, names_
         if len(idxParam)==1:
             vess[i]['P0'] = float(df_params.at[idxParam[0],"value"])*convP
         elif len(idxParam)==0:
-            print(f"Parameter {nameP} not found in parameters dataframe. Using the reference pressure of input.ini (P0 for arteries, P0V for veins).")
+            print(f"Parameter {nameP} not found in parameters dataframe. Using the reference pressure of input.ini (P0 for "
+                  "arteries, P0V for veins): u_0 of the first 1D artery (vein) that has one, otherwise 1e5 dyne/cm2 = 75 mmHg "
+                  "for arteries (6666 dyne/cm2 = 5 mmHg for veins).")
             vess[i]['P0'] = np.nan #XXX the 1D solver then uses P0 (arteries) or P0V (veins) of input.ini
         elif len(idxParam)>1:
             sys.exit(f"Multiple matches for parameter {nameP} found in parameters dataframe.")

@@ -294,7 +294,7 @@ public:
         std::cout << "Coupler1d0d :: MPI world ranks : 0d solver " << rank0d << " || 1d solver " << rank1d << std::endl;
         std::cout << "Number of one-to-one 1d-0d connections: " << N1d0d << " || global connections (e.g. volume sum): "
                   << N1d0dGlobal << std::endl;
-        std::cout << "Total number of connections (including global connections): " << N1d0dTot << " || With time step connection: "  << N1d0dTot+1 << std::endl;
+        std::cout << "Total number of connections (including global connections): " << N1d0dTot << std::endl;
     }
 
     // Send the coupling layout to both solvers, which check it against their own and abort the MPI job on any mismatch.
