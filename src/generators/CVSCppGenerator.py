@@ -60,8 +60,11 @@ def get_time_window(pre_time, sim_time, dt): # OK
     Time window of a cpp model, from pre_time and sim_time of the user inputs (yaml file), as for the other model
     types: the model runs from 0 to pre_time + sim_time, and its results are saved from pre_time (every dt).
     pre_time and sim_time must be multiples of dt (the output time step), so that the first output time is
-    pre_time and the last one is pre_time + sim_time.
-    Returns pre_time and sim_time as floats; exits with an error if they are not valid.
+    pre_time and the last one is pre_time + sim_time: otherwise they are rounded to the nearest multiple of dt, with
+    a warning.
+    Returns pre_time, sim_time and dt as floats. Exits with an error if one of them is not a number, or if sim_time
+    is rounded to 0; a negative pre_time, or a sim_time or dt that is not > 0, is replaced by a default value (20 s,
+    2 s and 1e-3 s), with a warning.
     In a coupled 1d-0d model, they are written in the coupler configuration file (coupler_config.json), from which
     the coupler, the 0d solver and the 1d solver all take them (see coupling_end_time() in coupler_mpi_common.h).
     '''
@@ -101,9 +104,22 @@ def get_time_window(pre_time, sim_time, dt): # OK
     # rounded to the nearest multiple of dt, halves away from zero as std::round in the cpp solvers
     # (e.g. 0.0105 -> 0.011 with dt = 0.001; Python's round() would give 0.010)
     if not abs(pre_time - round_half_away(pre_time/dt)*dt) <= TOL_TIME:
-        pre_time = round_half_away(pre_time/dt)*dt
+        rounded = round_half_away(pre_time/dt)*dt
+        print(f"get_time_window :: WARNING: pre_time = {pre_time:.12g} in the user inputs is not a multiple of dt = "
+              f"{dt:.12g} (output time step): rounded to pre_time = {rounded:.12g}, so that the results are saved "
+              "exactly from pre_time")
+        pre_time = rounded
     if not abs(sim_time - round_half_away(sim_time/dt)*dt) <= TOL_TIME:
-        sim_time = round_half_away(sim_time/dt)*dt
+        rounded = round_half_away(sim_time/dt)*dt
+        if not rounded > 0.0:
+            # checked after rounding: a sim_time shorter than dt/2 would give no results (and stop a coupled run at start-up)
+            print(f"get_time_window :: ERROR: sim_time = {sim_time:.12g} in the user inputs is rounded to 0, the nearest "
+                  f"multiple of dt = {dt:.12g} (output time step): it must be at least dt/2 = {dt/2:.12g}")
+            exit(1)
+        print(f"get_time_window :: WARNING: sim_time = {sim_time:.12g} in the user inputs is not a multiple of dt = "
+              f"{dt:.12g} (output time step): rounded to sim_time = {rounded:.12g}, so that the results are saved "
+              "exactly up to pre_time + sim_time")
+        sim_time = rounded
 
     return pre_time, sim_time, dt
 
