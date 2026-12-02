@@ -76,23 +76,50 @@ int main(int argc, char* argv[]) {
     double T0 = -1.0; // cardiac period: parameter T of the model
     double pre_time = -1.0; // time simulated to reach a periodic steady state (results are not saved)
     double sim_time = -1.0; // time simulated after pre_time, with the results saved
-    std::string modelName;
-    std::string initStatePath;
-    // values of the coupler configuration file (coupler_config.json), passed by launch_coupled_mpi.bash
+    std::string modelName; // network name (networkName of the coupler configuration file), printed below
+    std::string initStatePath = "None"; // folder of the initial values (sol0D_states.txt, sol0D_variables.txt), or None
+    // values of the coupler configuration file (coupler_config.json), passed by launch_coupled_mpi.bash: each option is
+    // followed by its value
+    auto option_value = [&](int& i) -> std::string {
+        if (i+1 >= argc) {
+            std::cerr << "0d solver :: ERROR: option " << argv[i] << " has no value" << std::endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+            return std::string();
+        }
+        return std::string(argv[++i]);
+    };
+    auto number_value = [&](int& i) -> double {
+        const std::string option = argv[i];
+        const std::string text = option_value(i);
+        size_t used = 0;
+        double value = 0.0;
+        try {
+            value = std::stod(text, &used);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used == 0 || used != text.size() || !std::isfinite(value)) {
+            std::cerr << "0d solver :: ERROR: option " << option << ": " << std::quoted(text) << " is not a finite number" << std::endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        return value;
+    };
     for (int i = 1; i < argc; i++) {
-        if (std::strcmp(argv[i], "-ODEsolver") == 0) ODEsolver = std::string(argv[++i]);
-        else if (std::strcmp(argv[i], "-T0") == 0) T0 = std::stod(std::string(argv[++i]));
-        else if (std::strcmp(argv[i], "-preTime") == 0) pre_time = std::stod(std::string(argv[++i]));
-        else if (std::strcmp(argv[i], "-simTime") == 0) sim_time = std::stod(std::string(argv[++i]));
-        else if (std::strcmp(argv[i], "-networkName") == 0) modelName = std::string(argv[++i]);
-        else if (std::strcmp(argv[i], "-initStatePath") == 0) initStatePath = std::string(argv[++i]);
+        if (std::strcmp(argv[i], "-ODEsolver") == 0) ODEsolver = option_value(i);
+        else if (std::strcmp(argv[i], "-T0") == 0) T0 = number_value(i);
+        else if (std::strcmp(argv[i], "-preTime") == 0) pre_time = number_value(i);
+        else if (std::strcmp(argv[i], "-simTime") == 0) sim_time = number_value(i);
+        else if (std::strcmp(argv[i], "-networkName") == 0) modelName = option_value(i);
+        else if (std::strcmp(argv[i], "-initStatePath") == 0) initStatePath = option_value(i);
+        else if (std::strcmp(argv[i], "-coupled") == 0) i++; // read above (with its value)
+        else std::cout << "0d solver :: WARNING: unknown option " << std::quoted(argv[i]) << " ignored" << std::endl;
     }
     if (!(T0 > 0.0) || !(pre_time >= 0.0) || !(sim_time > 0.0)) {
         std::cerr << "0d solver :: ERROR: -T0 > 0, -preTime >= 0 and -simTime > 0 are required in a coupled run (T0 = "
                   << T0 << ", pre_time = " << pre_time << ", sim_time = " << sim_time << " given)" << std::endl;
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    std::cout << "0d solver :: ODE solver : " << ODEsolver << std::endl;
+    std::cout << "0d solver :: network : " << modelName << " || ODE solver : " << ODEsolver << std::endl;
     std::cout << "0d solver :: T0 : " << T0 << " || pre_time : " << pre_time << " || sim_time : " << sim_time << std::endl;
  
     // initialize 0d model.
