@@ -671,7 +671,8 @@ def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_
         'mV': 10.0,
         'nV': -1.5,
         'pries': 0,
-        'couplePtot': 0, # 1,
+        'couplePtot': 1, # total pressure (1) or pressure (0) continuity between the 1D vessels at their junctions
+        'couplePtot_0d': 0, # total pressure (1) or pressure (0) at the 1D-0D interfaces with one 1D vessel
         'P0': P0A,
         'P0V': P0V,
         'PiniA': P0A,
