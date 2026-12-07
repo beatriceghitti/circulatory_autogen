@@ -40,6 +40,13 @@ from urllib.parse import urlparse
 TOL_TIME = 1e-11 # 1e-13; time tolerance of fully 0d models only (coupled models use COUPLING_TOL_TIME from coupler_mpi_common.h)
 REL_TOL = 1e-7
 ABS_TOL = 1e-9
+# absolute tolerance [m3] of the 1d-0d flux accumulators M_k (coupled models, CVODE): far above the M_k of a typical run
+# (an estimate: about 0.08 m3 after 1000 s for a connection carrying a typical cardiac output of 5 L/min), so that they
+# are left out of the error and Newton tests, while CVODE's difference-quotient perturbation of their Jacobian columns stays small.
+ABS_TOL_ACCUMULATOR = 1.0
+# volumes summed in the 0d blood volume of the coupling diagnostics (sol0D_coupling.txt) in the modules that do not
+# define a total volume q: the heart chambers and the terminal volume q_T
+VOLUME_NAMES_WITHOUT_Q = ('q_ra', 'q_rv', 'q_la', 'q_lv', 'q_RA', 'q_RV', 'q_LA', 'q_LV', 'q_T')
 
 
 def round_half_away(x):
@@ -1901,6 +1908,209 @@ class CVS0DCppGenerator(object):
                 self.conn_1d_0d_info[conn['key']]["port_flow0_or_press1"] = 1
                 self.conn_1d_0d_info[conn['key']]["pressure_bc_as_flow_bc"] = 1
 
+        # 1d-0d flux accumulators (coupled models), see the coupling design document: one extra state M_k 
+        # per one-to-one connection k, integrated by the ODE solver after the STATE_COUNT states of the model 
+        # (SOLVER_STATE_COUNT states in all), with dM_k/dt = g0D_k*f_k:
+        # - f_k: the flow of the 0d module at the connection, positive in the direction of the module, taken from the same
+        #   variable as its volume equation: the flow received from the 1d solver (flow bc), or the flow sent to it
+        #   (pressure bc, also when exchanged as a flow bc, where that flow is computed after the exchange);
+        # - g0D_k = -1 at the inlet of the 0d module, +1 at its outlet: dM_k/dt is the flow from the 0d model into the node.
+        # The ODE solver then moves exactly M_k(t^{n+1}) - M_k(t^n) out of the 0d volumes through connection k, whatever
+        # its tolerances, Newton iterations, history or rejected steps. M_k never feeds back into the model.
+        n_model_states = len(analysed_model.states())
+        units_of = {('variable', av.index()): av.variable().units().name() for av in analysed_model.variables()}
+        units_of.update({('state', s.index()): s.variable().units().name() for s in analysed_model.states()})
+        names_of = {('variable', k): n for k, n in variable_names.items()}
+        for s in analysed_model.states():
+            try:
+                names_of[('state', s.index())] = f"{s.variable().parent().name()}/{s.variable().name()}"
+            except Exception:
+                names_of[('state', s.index())] = s.variable().name()
+        n_accumulators = len(coupling_connections) if self.couple_to_1d else 0
+        accumulator_code = ""
+        unit_errors = []
+        for i, conn in enumerate(coupling_connections if self.couple_to_1d else []):
+            if conn['flow_bc']:
+                ref, what = ('variable', conn['received']), 'flow received from the 1d solver'
+            else:
+                ref, what = ('state' if conn['sent_is_state'] else 'variable', conn['sent']), 'flow sent to the 1d solver'
+            if units_of.get(ref) != 'm3_per_s':
+                unit_errors.append(f"{conn['where']}: the {what}, {names_of.get(ref, ref)}, is in "
+                                   f"{units_of.get(ref, 'unknown units')}, not m3_per_s")
+            g0D = -conn['sign'] # sign: +1 at the inlet of the 0d module (1d outlet), -1 at its outlet (1d inlet)
+            array = 'statesLoc' if ref[0] == 'state' else 'varLoc'
+            accumulator_code += (f"    ratesLoc[STATE_COUNT+{i}] = {'-' if g0D < 0 else ''}{array}[{ref[1]}]; // M_{i+1}, "
+                                 f"connection {conn['key']}: {what} at the {'inlet' if g0D < 0 else 'outlet'} of the "
+                                 f"0d module (g0D = {g0D:+d})\n")
+        if unit_errors:
+            print("generate_cpp :: ERROR: the flows of the 0d modules at the 1d-0d connections must be in m3_per_s (the "
+                  "1d-0d flux accumulators and the values exchanged with the 1d solver are in SI units):\n  "
+                  + "\n  ".join(unit_errors))
+            exit(1)
+        if accumulator_code:
+            accumulator_code = ("    // 1d-0d flux accumulators M_k: volume per unit time from the 0d model into the 1d model through each\n"
+                                "    // connection, from the same flows as the volume equations above (see the coupling design document)\n"
+                                + accumulator_code)
+
+        # 0d blood volume V_0D of the coupling diagnostics (sol0D_coupling.txt): the total volume q of every module that
+        # defines it (a state, or a variable equal to the volume states of the module plus a constant unstressed volume),
+        # and in the modules without q the heart chambers and q_T (VOLUME_NAMES_WITHOUT_Q). Not every m3 state is a blood
+        # volume (e.g. the air volumes of the lung modules, which define no q). Each volume state is counted once: the
+        # volume states that each candidate depends on are followed through libCellML's lines, the q are taken first
+        # (those with fewer volume states first, a q that shares a state with one already taken is left out, e.g. a sum of
+        # other volumes), then the heart chambers and q_T that no q taken contains (e.g. a heart module whose q is the sum
+        # of its chambers, defined in another component of the flattened model, contributes q only).
+        volume_terms = [] # ((state or variable, index), name)
+        if self.couple_to_1d:
+            def flat_components(parent):
+                for j in range(parent.componentCount()):
+                    yield parent.component(j)
+                    yield from flat_components(parent.component(j))
+            def analysed_reference(variable):
+                for s in analysed_model.states():
+                    if analysed_model.areEquivalentVariables(s.variable(), variable):
+                        return ('state', s.index())
+                for av in analysed_model.variables():
+                    if analysed_model.areEquivalentVariables(av.variable(), variable):
+                        return ('variable', av.index())
+                return None
+            used_by_line = {} # variable index -> (variables, states) used by the line that computes it
+            for line2 in non_external_lines:
+                lhs, used = _split_variable_line(line2)
+                used_by_line[lhs] = (used, {int(k) for k in re.findall(r"states\[(\d+)\]", line2.split("=", 1)[1])})
+            def volume_states(ref):
+                if ref[0] == 'state':
+                    return {ref[1]}
+                found, stack, visited = set(), [ref[1]], set()
+                while stack:
+                    k = stack.pop()
+                    if k in visited or k not in used_by_line:
+                        continue
+                    visited.add(k)
+                    found |= used_by_line[k][1]
+                    stack.extend(used_by_line[k][0])
+                return found
+            q_candidates, other_candidates = [], [] # (position, reference, name, volume states)
+            for position, comp in enumerate(flat_components(flat_model)):
+                q = comp.variable('q')
+                if q is not None and q.units().name() == 'm3':
+                    variables_here, target = [q], q_candidates
+                else:
+                    variables_here = [comp.variable(name) for name in VOLUME_NAMES_WITHOUT_Q
+                                      if comp.variable(name) is not None and comp.variable(name).units().name() == 'm3']
+                    target = other_candidates
+                for v in variables_here:
+                    ref = analysed_reference(v)
+                    if ref is not None:
+                        target.append((position, ref, f"{comp.name()}/{v.name()}", volume_states(ref)))
+            selected, covered, overlapping = [], set(), []
+            for position, ref, name, states_of in sorted(q_candidates, key=lambda c: (len(c[3]), c[0])):
+                if ref in [r for _, r, _ in selected]:
+                    continue # the same variable in two components (connected)
+                if states_of & covered:
+                    overlapping.append(name)
+                    continue
+                selected.append((position, ref, name))
+                covered |= states_of
+            for position, ref, name, states_of in other_candidates:
+                if ref in [r for _, r, _ in selected] or states_of & covered:
+                    continue # already in a q taken (or the same variable)
+                selected.append((position, ref, name))
+                covered |= states_of
+            volume_terms = [(ref, name) for _, ref, name in sorted(selected, key=lambda c: c[0])]
+            left_out = [names_of[('state', s.index())] for s in analysed_model.states()
+                        if units_of[('state', s.index())] == 'm3' and s.index() not in covered]
+            print(f"1d-0d coupling diagnostics: the 0d blood volume V_0D (sol0D_coupling.txt) sums {len(volume_terms)} volumes "
+                  f"({sum(r[0] == 'state' for r, _ in volume_terms)} states, {sum(r[0] == 'variable' for r, _ in volume_terms)} "
+                  "variables): the total volume q of each module, or the heart chambers and q_T")
+            if overlapping:
+                print("generate_cpp :: NOTE: total volumes q left out of the 0d blood volume V_0D of the coupling diagnostics, "
+                      "because they share volume states with other q (e.g. a sum of volumes): " + ", ".join(overlapping))
+            if left_out:
+                print("generate_cpp :: NOTE: states in m3 left out of the 0d blood volume V_0D of the coupling diagnostics "
+                      "(in no module's total volume q, and not a heart chamber or q_T; e.g. air volumes): "
+                      + ", ".join(left_out))
+        # code of the coupling diagnostics (coupled models)
+        coupling_output_code = ""
+        if self.couple_to_1d:
+            def c_text(text):
+                return text.replace('\\', '\\\\').replace('"', '\\"')
+            columns = "# 0: t[s]; 1: V_0D[m3]; " + "".join(f"{i+2}: M_{i+1}[m3] ({c_text(conn['where'])}); "
+                                                       for i, conn in enumerate(coupling_connections))
+            terms = "# V_0D = " + " + ".join(name for _, name in volume_terms)
+            coupling_output_code = f"""
+// 1d-0d coupling diagnostics (see the coupling design document), at the output times: the 0d blood volume V_0D (the
+// total volume q of every module that defines it, and the heart chambers and q_T in the others) and the 1d-0d flux
+// accumulators M_k (volume moved from the 0d model into the 1d model through connection k since the start of the run).
+// In a closed-loop 0d model, V_0D + sum_k M_k is constant to round-off.
+void Model0d::openCouplingOutputFile(std::string outDir)
+{{
+    std::string path = outDir+"sol0D_coupling.txt";
+    outFileCoupling.open(path.c_str());
+    if (!outFileCoupling.is_open()) {{
+        std::cerr << "0d solver :: ERROR: openCouplingOutputFile() could not open the output file " << path << std::endl;
+        exit(1);
+    }}
+    outFileCoupling << "{columns}" << std::endl;
+    outFileCoupling << "{c_text(terms)}" << std::endl;
+    outFileCoupling.flush();
+}}
+
+void Model0d::writeCouplingOutput(double voiLoc)
+{{
+    double volume0d = 0.0;
+"""
+            for (kind, idx), name in volume_terms:
+                coupling_output_code += f"    volume0d += {'states' if kind == 'state' else 'variables'}[{idx}]; // {name}\n"
+            coupling_output_code += """    outFileCoupling << std::scientific << std::setprecision(18) << voiLoc << " " << volume0d;
+    for (size_t k = STATE_COUNT; k < SOLVER_STATE_COUNT; ++k) {
+        outFileCoupling << " " << states[k];
+    }
+    outFileCoupling << std::endl;
+    outFileCoupling.flush();
+}
+
+void Model0d::closeCouplingOutputFile()
+{
+    outFileCoupling.close();
+}
+
+"""
+
+        # tolerances of CVODE: REL_TOL and ABS_TOL, and with the 1d-0d flux accumulators, ABS_TOL_ACCUMULATOR for these
+        # (left out of the tests)
+        cvode_tolerances_code = f"""    // Set our scalar relative and absolute tolerances.
+    sunrealtype reltol = {REL_TOL}; // TODO get this from user_inputs.yaml too
+    sunrealtype abstol = {ABS_TOL}; // TODO get this from user_inputs.yaml too
+"""
+        petsc_jacobian_code = ""
+        if n_accumulators == 0:
+            cvode_tolerances_code += "    CVodeSStolerances(solver, reltol, abstol);"
+        else:
+            cvode_tolerances_code += f"""    // Tolerances with the 1d-0d flux accumulators M_k, set with CVodeSVtolerances (one scalar relative tolerance, and one
+    // absolute tolerance per component of the SOLVER_STATE_COUNT states):
+    // - M_k: absolute tolerance absTolAccumulator, far above the M_k of a typical run. The M_k never feed back into the
+    //   model and grow over the run: with it, they are left out of the error and Newton tests;
+    // - states of the model: abstol, and for all components reltol, both scaled by scaleTol. CVODE's tests use a weighted
+    //   RMS norm over all SOLVER_STATE_COUNT components, in which the terms of the M_k are ~0 but count in the mean: the
+    //   scaling scaleTol = sqrt(STATE_COUNT/SOLVER_STATE_COUNT) keeps the tests on the model states as they are without
+    //   the M_k, whatever the number of connections.
+    const sunrealtype absTolAccumulator = {ABS_TOL_ACCUMULATOR}; // [m3]
+    const sunrealtype scaleTol = std::sqrt(static_cast<sunrealtype>(STATE_COUNT)/static_cast<sunrealtype>(SOLVER_STATE_COUNT));
+    N_Vector abstolVec = N_VNew_Serial(SOLVER_STATE_COUNT, context);
+    for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {{
+        NV_Ith_S(abstolVec, i) = (i < STATE_COUNT) ? scaleTol*abstol : absTolAccumulator;
+    }}
+    CVodeSVtolerances(solver, scaleTol*reltol, abstolVec); // CVODE keeps its own copy of abstolVec
+    N_VDestroy_Serial(abstolVec);"""
+            
+            petsc_jacobian_code = """
+    // Jacobian of the right-hand side by finite differences in TSRHSJacobianFD() (1d-0d coupled model): PETSc forms the
+    // Jacobian of the implicit residual of CN and BDF as shift*I - J, with the identity added exactly
+    PETSC_CHECK(MatCreateDense(PETSC_COMM_WORLD, PETSC_DECIDE, PETSC_DECIDE, SOLVER_STATE_COUNT, SOLVER_STATE_COUNT, NULL, &J));
+    PETSC_CHECK(MatSetUp(J));
+    PETSC_CHECK(TSSetRHSJacobian(ts, J, J, TSRHSJacobianFD, this));"""
+
         #XXX saving final 1d-0d connectvity information in generated model directory
         if self.conn_1d_0d_info is not None and self.couple_to_1d:
             # named after the whole file_prefix, as the coupler reads <networkName>_coupler1d0d.json with
@@ -2085,6 +2295,14 @@ public:
     double * variables;
         """
 
+        otherHeaderInits += f"""
+    // states integrated by the ODE solver: the STATE_COUNT states of the model, followed in a coupled model by one 1d-0d
+    // flux accumulator per one-to-one connection (see computeRates()). STATE_COUNT keeps its meaning everywhere else
+    // (STATE_INFO, output files, initial states).
+    static constexpr size_t SOLVER_STATE_COUNT = {n_model_states + n_accumulators};
+    double * createSolverStatesArray();
+        """
+
         delayHistoriesMember = """
     std::vector<DelayHistory> delayHistories; // one per delay variable, see getDelayVariables()
         """
@@ -2154,6 +2372,12 @@ public:
     std::vector<double> zero_data_dt;    // {time, time step}, 0d -> coupler
     std::vector<double> parent_data_dt;  // {time, time step}, coupler -> 0d
     std::vector<double> parent_data_vol; // N1d0dGlobal x DATA_LENGTH (row-major), coupler -> 0d: global connections (TAG_VOL)
+
+    // 1d-0d coupling diagnostics (sol0D_coupling.txt): 0d blood volume and 1d-0d flux accumulators at the output times
+    std::ofstream outFileCoupling;
+    void openCouplingOutputFile(std::string outDir);
+    void writeCouplingOutput(double voiLoc);
+    void closeCouplingOutputFile();
             """
 
         classFinisherHeader = """
@@ -2363,6 +2587,7 @@ Model0d::Model0d() :
         max_func_found = any(l.startswith('double max') for l in lines)
         
         lines_to_pass = []
+        rates_function_end = None # line of the closing brace of computeRates()
         lines_to_pass_rates = []
         lines_to_pass_variables = []
         init_lines_to_mod = []
@@ -2469,6 +2694,7 @@ Model0d::Model0d() :
                     if iStart is None or iEnd is None:
                         print(f"generate_cpp :: ERROR: Start or end line index of computeRates function not found: {iStart} {iEnd}.")
                         exit(1)
+                    rates_function_end = iEnd
 
                     line = line + "\n"      # start from the original line
                     line += "{\n"           # add the opening brace
@@ -2564,6 +2790,9 @@ Model0d::Model0d() :
                     # line = line.replace('variables', 'variables_') # I dont like this format:))
                     line = line.replace('variables', 'varLoc')
 
+                if iL == rates_function_end and accumulator_code:
+                    # 1d-0d flux accumulators: the last lines of computeRates(), after libCellML's rate lines
+                    postClassInit += accumulator_code
                 # postClassInit += line + '\n'
                 if (iL not in lines_to_pass and iL not in lines_to_pass_rates and iL not in lines_to_pass_variables):
                     postClassInit += line + '\n'
@@ -2571,8 +2800,8 @@ Model0d::Model0d() :
                     pass
 
         classInit += f"""
-            states = createStatesArray();
-            rates = createStatesArray(); // same size as states, should really be different function
+            states = createSolverStatesArray(); // the states of the model, then the 1d-0d flux accumulators (coupled model)
+            rates = createSolverStatesArray(); // same size as states
             variables = createVariablesArray();
         """
 
@@ -2633,6 +2862,20 @@ Model0d::Model0d() :
 
 
         solverInitFunction = """ 
+double * Model0d::createSolverStatesArray()
+{
+    // states integrated by the ODE solver (SOLVER_STATE_COUNT): the states of the model, then the 1d-0d flux
+    // accumulators of a coupled model, which start at 0 and are never reset (initialise() and the initial state files
+    // set only the first STATE_COUNT values)
+    double *res = (double *) malloc(SOLVER_STATE_COUNT*sizeof(double));
+
+    for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
+        res[i] = 0.0;
+    }
+
+    return res;
+}
+
 void Model0d::set_ode_solver(std::string ODEsolver)
 {
     solver_0d = ODEsolver;
@@ -2645,7 +2888,7 @@ void Model0d::set_ode_solver(std::string ODEsolver)
     // Create our CVODE solver object, using the variable-step, variable-order, implicit BDF method.
     solver = CVodeCreate(CV_BDF, context);
     // Initialise our CVODE solver.
-    y = N_VMake_Serial(STATE_COUNT, states, context);
+    y = N_VMake_Serial(SOLVER_STATE_COUNT, states, context);
     CVodeInit(solver, func, voi, y);
     // Set our user data.
     userData = new UserOdeData(variables, std::bind(&Model0d::computeRates, this, std::placeholders::_1, 
@@ -2660,15 +2903,12 @@ void Model0d::set_ode_solver(std::string ODEsolver)
     CVodeSetMaxStep(solver, hmax);
     // Set our linear solver.
     // Create matrix object.
-    matrix = SUNDenseMatrix(STATE_COUNT, STATE_COUNT, context);
+    matrix = SUNDenseMatrix(SOLVER_STATE_COUNT, SOLVER_STATE_COUNT, context);
     // Create linear solver object.
     linearSolver = SUNLinSol_Dense(y, matrix, context);
     // Attach linear solver module
     CVodeSetLinearSolver(solver, linearSolver, matrix);
-    // Set our scalar relative and absolute tolerances.
-    sunrealtype reltol = {REL_TOL}; // TODO get this from user_inputs.yaml too
-    sunrealtype abstol = {ABS_TOL}; // TODO get this from user_inputs.yaml too
-    CVodeSStolerances(solver, reltol, abstol);
+{cvode_tolerances_code}
     // CVodeSetMaxOrd not called, so the maximum BDF order stays 5 (CVODE starts at order 1 and raises or lowers the order as it goes).
     // CVodeSetNonlinearSolver not set, so Newton iteration is the default nonlinear solver.
     // CVodeSetJacFn not given, so the Jacobian is approximated internally by finite differences.
@@ -2681,14 +2921,14 @@ void Model0d::set_ode_solver(std::string ODEsolver)
 
     // Create solution vector
     PETSC_CHECK(VecCreate(PETSC_COMM_WORLD, &y));
-    PETSC_CHECK(VecSetSizes(y, PETSC_DECIDE, STATE_COUNT));
+    PETSC_CHECK(VecSetSizes(y, PETSC_DECIDE, SOLVER_STATE_COUNT));
     PETSC_CHECK(VecSetFromOptions(y));
 
     // Create TS
     PETSC_CHECK(TSCreate(PETSC_COMM_WORLD, &ts)); // create the timestepper (TS) object
     PETSC_CHECK(TSSetProblemType(ts, TS_NONLINEAR)); // TSProblemType is one of TS_LINEAR or TS_NONLINEAR
     PETSC_CHECK(TSSetRHSFunction(ts, NULL, TSRHSfunc, this)); // set the RHS function
-    // 'this' --> pointer to your Model0d object; PETSc stores it, so that every time it calls TSRHSfunc, it passes that same pointer as ctx.
+    // 'this' --> pointer to your Model0d object; PETSc stores it, so that every time it calls TSRHSfunc, it passes that same pointer as ctx.{petsc_jacobian_code}
     PETSC_CHECK(TSSetSolution(ts, y));
 
 
@@ -2797,11 +3037,11 @@ void Model0d::set_ode_solver(std::string ODEsolver)
 """
         else:
             solverInitFunction += """
-    states0 = createStatesArray(); // store initial state, before evolving to the next time level
-    k1 = createStatesArray(); // same size as states, should really be different function
-    k2 = createStatesArray(); // same size as states, should really be different function
-    k3 = createStatesArray(); // same size as states, should really be different function
-    k4 = createStatesArray(); // same size as states, should really be different function
+    states0 = createSolverStatesArray(); // store initial state, before evolving to the next time level
+    k1 = createSolverStatesArray(); // same size as states
+    k2 = createSolverStatesArray(); // same size as states
+    k3 = createSolverStatesArray(); // same size as states
+    k4 = createSolverStatesArray(); // same size as states
     // Runge-Kutta 4 weights
     wRK4[0] = 1./6.;
     wRK4[1] = 1./3.;
@@ -2844,6 +3084,7 @@ void Model0d::set_ode_solver(std::string ODEsolver)
                                    if isinstance(value, int) and not isinstance(value, bool))
                 couplingFunctions += f"        {{{fields}}}, // connection {iC+1}\n"
             couplingFunctions += "    };\n}\n\n"
+            couplingFunctions += coupling_output_code
 
 
         # print("#################################################")
@@ -3381,14 +3622,14 @@ void Model0d::initialiseVariablesAndComputeConstants() {
     // reinitialise the CVODE solver with the initialised state variables (y wraps the states array without owning it:
     // the vector made in set_ode_solver() is destroyed first, otherwise it would leak)
     N_VDestroy_Serial(y);
-    y = N_VMake_Serial(STATE_COUNT, states, context);
+    y = N_VMake_Serial(SOLVER_STATE_COUNT, states, context);
     CVodeReInit(solver, voi, y);
         """
         elif self.solver == 'PETSC':
             externalInteractionFunctions += """
     PetscScalar *y_arr;
     PETSC_CHECK(VecGetArray(y, &y_arr));
-    std::copy(states, states + STATE_COUNT, y_arr);
+    std::copy(states, states + SOLVER_STATE_COUNT, y_arr);
     PETSC_CHECK(VecRestoreArray(y, &y_arr));
 
     PETSC_CHECK(TSSetSolution(ts, y)); // set the initial conditions
@@ -3551,7 +3792,7 @@ void Model0d::solveOneStep(double dtLoc)
 
     const PetscScalar *y_arr;
     PETSC_CHECK(VecGetArrayRead(y, &y_arr));
-    std::copy(y_arr, y_arr + STATE_COUNT, states);
+    std::copy(y_arr, y_arr + SOLVER_STATE_COUNT, states);
     PETSC_CHECK(VecRestoreArrayRead(y, &y_arr));
 
 """
@@ -3582,11 +3823,11 @@ void Model0d::solveOneStep(double dtLoc)
             solveOneStepFunction += """
     if (solver_0d == \"explEul\") {
         // Step 1
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states0[i] = states[i];
         }
         computeRates(voi, 0.0*dt, states0, k1, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             rates[i] = k1[i];
             states[i] = states0[i] + dt*rates[i];
         }
@@ -3597,18 +3838,18 @@ void Model0d::solveOneStep(double dtLoc)
     }
     else if (solver_0d == \"Heun\") {
         // Step 1
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states0[i] = states[i];
         }
         computeRates(voi, 0.0*dt, states0, k1, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states[i] = states0[i] + dt*k1[i];
         }
         // computeNonExternalVariables(voi+dt, states, k1, variables);
 
         // Step 2
         computeRates(voi+dt, dt, states, k2, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             rates[i] = 0.5*(k1[i] + k2[i]);
             states[i] = states0[i] + dt*rates[i];
         }
@@ -3619,18 +3860,18 @@ void Model0d::solveOneStep(double dtLoc)
     }
     else if (solver_0d == \"midpoint\") {
         // Step 1
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states0[i] = states[i];
         }
         computeRates(voi, 0.0*dt, states0, k1, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states[i] = states0[i] + 0.5*dt*k1[i];
         }
         // computeNonExternalVariables(voi+0.5*dt, states, k1, variables);
 
         // Step 2
         computeRates(voi+0.5*dt, 0.5*dt, states, k2, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states[i] = states0[i] + dt*k2[i];
         }
         // // computeVariables(voi+dt, states, k2, variables);
@@ -3640,32 +3881,32 @@ void Model0d::solveOneStep(double dtLoc)
     }
     else if (solver_0d == \"RK4\") {
         // Step 1
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states0[i] = states[i];
         }
         computeRates(voi, 0.0*dt, states0, k1, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states[i] = states0[i] + 0.5*dt*k1[i];
         }
         // computeNonExternalVariables(voi+0.5*dt, states, k1, variables);
         
         // Step 2
         computeRates(voi+0.5*dt, 0.5*dt, states, k2, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states[i] = states0[i] + 0.5*dt*k2[i];
         }
         // computeNonExternalVariables(voi+0.5*dt, states, k2, variables);
     
         // Step 3
         computeRates(voi+0.5*dt, 0.5*dt, states, k3, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             states[i] = states0[i] + dt*k3[i];
         }
         // computeNonExternalVariables(voi+dt, states, k3, variables);
         
         // Step 4
         computeRates(voi+dt, dt, states, k4, variables);
-        for (size_t i = 0; i < STATE_COUNT; ++i) {
+        for (size_t i = 0; i < SOLVER_STATE_COUNT; ++i) {
             rates[i] = wRK4[0]*k1[i] + wRK4[1]*k2[i] + wRK4[2]*k3[i] + wRK4[3]*k4[i];
             states[i] = states0[i] + dt*rates[i];
         }
@@ -3960,31 +4201,48 @@ PetscErrorCode SNESConvergedWRMS(SNES snes, PetscInt it, PetscReal xnorm, PetscR
                                  SNESConvergedReason *reason, void *ctx)
 {
     PetscFunctionBeginUser;
-    // PETSc default tests
-    PetscCall(SNESConvergedDefault(snes, it, xnorm, snorm, fnorm, reason, NULL));
+    // The states of the model only: the 1d-0d flux accumulators that follow them in a coupled model never feed back into
+    // the model and grow over the run, and are left out of the tests (see the coupling design document)
+    TS ts = static_cast<TS>(ctx);
+    Vec x, dx;
+    PetscCall(SNESGetSolution(snes, &x));
+    PetscInt n;
+    PetscCall(VecGetLocalSize(x, &n));
+    void *rhsCtx = NULL;
+    PetscCall(TSGetRHSFunction(ts, NULL, NULL, &rhsCtx));
+    const PetscInt nTest = PetscMin(n, static_cast<PetscInt>(static_cast<Model0d*>(rhsCtx)->STATE_COUNT));
+    const PetscScalar *x_arr, *dx_arr;
+
+    // PETSc default tests, with the norm of the states of the model in the test on the size of the Newton update
+    // (|dx| < stol*|x|): the norm of all the solver states would include the 1d-0d flux accumulators
+    PetscReal xnormTest = xnorm;
+    if (nTest < n) {
+        PetscCall(VecGetArrayRead(x, &x_arr));
+        PetscReal sumSquares = 0.0;
+        for (PetscInt i = 0; i < nTest; ++i) {
+            sumSquares += PetscRealPart(x_arr[i]*PetscConj(x_arr[i]));
+        }
+        PetscCall(VecRestoreArrayRead(x, &x_arr));
+        xnormTest = PetscSqrtReal(sumSquares);
+    }
+    PetscCall(SNESConvergedDefault(snes, it, xnormTest, snorm, fnorm, reason, NULL));
     if (*reason != SNES_CONVERGED_ITERATING || it == 0) PetscFunctionReturn(PETSC_SUCCESS);
 
     // New CVODE-style convergence test:
     // accepts once the last Newton update is below 0.1 of the solution tolerances
-    TS ts = static_cast<TS>(ctx);
     PetscReal abstol, reltol;
     PetscCall(TSGetTolerances(ts, &abstol, NULL, &reltol, NULL));
-    Vec x, dx;
-    PetscCall(SNESGetSolution(snes, &x));
     PetscCall(SNESGetSolutionUpdate(snes, &dx)); // last Newton update (full step: basic line search)
-    const PetscScalar *x_arr, *dx_arr;
-    PetscInt n;
-    PetscCall(VecGetLocalSize(x, &n));
     PetscCall(VecGetArrayRead(x, &x_arr));
     PetscCall(VecGetArrayRead(dx, &dx_arr));
     PetscReal sum = 0.0;
-    for (PetscInt i = 0; i < n; ++i) {
+    for (PetscInt i = 0; i < nTest; ++i) {
         const PetscReal w = reltol*PetscAbsScalar(x_arr[i]) + abstol;
         sum += PetscRealPart((dx_arr[i]/w)*(dx_arr[i]/w));
     }
     PetscCall(VecRestoreArrayRead(x, &x_arr));
     PetscCall(VecRestoreArrayRead(dx, &dx_arr));
-    if (n > 0 && PetscSqrtReal(sum/n) < 0.1) *reason = SNES_CONVERGED_USER;
+    if (nTest > 0 && PetscSqrtReal(sum/nTest) < 0.1) *reason = SNES_CONVERGED_USER;
     PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -4002,8 +4260,11 @@ PetscErrorCode TSRHSfunc(TS ts, PetscReal t, Vec Y, Vec Ydot, void *ctx)
     const PetscScalar *y_ptr; // read-only view of the current state vector
     PetscScalar *ydot_ptr; // writable view where we will store dy/dt
     
-    // Get the local time step that the solver is using right now.
-    PetscReal dtLoc = model->dt;
+    // Time from the start of the global (coupling) time step to this evaluation of the rates, t - t^n, sent to the 1d
+    // solver in a coupled model: model->voi stays t^n during the whole TSSolve (it is advanced after TSSolve returns, see
+    // Model0d::solveOneStep()), also through the retried shorter steps. The whole time step model->dt would be wrong for
+    // every evaluation before the end of the step (e.g. the one of Crank-Nicolson at t^n).
+    PetscReal dtLoc = t - model->voi;
     
     // PetscReal tEndLoc;
     // TSGetMaxTime(ts, &tEndLoc); 
@@ -4032,6 +4293,55 @@ PetscErrorCode TSRHSfunc(TS ts, PetscReal t, Vec Y, Vec Ydot, void *ctx)
 }
 
         """
+            if n_accumulators > 0:
+                funcCC += """
+// Jacobian of the right-hand side f(t, y) by finite differences, for TSSetRHSJacobian (1d-0d coupled model).
+// PETSc then forms the Jacobian of the implicit residual of CN and BDF, shift*y + (terms of the previous steps) - f(t, y), as shift*I - J,
+// with the identity added exactly. Its own finite differences of that
+// whole residual (when no Jacobian is given) would break the volume conservation at the 1d-0d interfaces. Here:
+// - one column per state of the model, with the increment h = sqrt(eps)*max(|y_j|, 100*sqrt(eps)), made exactly
+//   representable ((y_j + h) - y_j);
+// - the columns of the 1d-0d flux accumulators are zero (the rates do not depend on them), and are not computed;
+// - every evaluation of the rates is an exchange with the 1d solver, at the time t of the Jacobian.
+PetscErrorCode TSRHSJacobianFD([[maybe_unused]] TS ts, PetscReal t, Vec Y, Mat A, Mat B, void *ctx)
+{
+    PetscFunctionBeginUser;
+    Model0d *model = static_cast<Model0d*>(ctx);
+    const PetscInt n = static_cast<PetscInt>(Model0d::SOLVER_STATE_COUNT);
+    const PetscInt nModel = static_cast<PetscInt>(model->STATE_COUNT);
+    std::vector<double> y(n), f0(n), f1(n);
+    const PetscScalar *y_ptr;
+    PetscCall(VecGetArrayRead(Y, &y_ptr));
+    std::copy(y_ptr, y_ptr + n, y.begin());
+    PetscCall(VecRestoreArrayRead(Y, &y_ptr));
+    const PetscReal dtLoc = t - model->voi; // time from the start of the global time step, as in TSRHSfunc()
+    model->computeRates(t, dtLoc, y.data(), f0.data(), model->variables);
+    PetscCall(MatZeroEntries(B));
+    const double sqrtEps = std::sqrt(std::numeric_limits<double>::epsilon());
+    for (PetscInt j = 0; j < nModel; ++j) {
+        const double yj = y[j];
+        double h = sqrtEps*std::max(std::fabs(yj), 100.0*sqrtEps);
+        if (yj < 0.0) h = -h;
+        volatile double yPlus = yj + h; // volatile: (yj + h) - yj must not be simplified to h
+        h = yPlus - yj;
+        y[j] = yPlus;
+        model->computeRates(t, dtLoc, y.data(), f1.data(), model->variables);
+        y[j] = yj;
+        for (PetscInt i = 0; i < n; ++i) {
+            const PetscScalar value = (f1[i] - f0[i])/h;
+            if (value != 0.0) PetscCall(MatSetValue(B, i, j, value, INSERT_VALUES));
+        }
+    }
+    PetscCall(MatAssemblyBegin(B, MAT_FINAL_ASSEMBLY));
+    PetscCall(MatAssemblyEnd(B, MAT_FINAL_ASSEMBLY));
+    if (A != B) {
+        PetscCall(MatAssemblyBegin(A, MAT_FINAL_ASSEMBLY));
+        PetscCall(MatAssemblyEnd(A, MAT_FINAL_ASSEMBLY));
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+"""
 
 
         delayHistoryHeader = """

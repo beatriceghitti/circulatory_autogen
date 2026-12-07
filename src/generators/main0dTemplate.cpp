@@ -200,11 +200,13 @@ int main(int argc, char* argv[]) {
     // initialisation of the model (e.g. reading initStatePath), so that a run that stops at start-up does not empty the
     // output files of a previous run.
     model0d->openOutputFiles(resFold);
+    model0d->openCouplingOutputFile(resFold); // 1d-0d coupling diagnostics (sol0D_coupling.txt)
 
     // t = 0 output row (pre_time = 0): the initial conditions, as the 1d solver. In a coupled run, it is written before
     // any exchange with the 1d solver, so the values received from it are 0 in this row.
     if (std::abs(tIni-tSaveRes)<=tolTime) {
         model0d->writeOutput(time);
+        model0d->writeCouplingOutput(time);
     }
 
     std::cout << "0d solver :: Initialization successful at initial time : " << time << std::endl;
@@ -236,6 +238,7 @@ int main(int argc, char* argv[]) {
             if (saveResTime) {
                 if (time >= tSaveRes-tolTime) {
                     model0d->writeOutput(time);
+                    model0d->writeCouplingOutput(time);
                 }
             }
             
@@ -252,16 +255,19 @@ int main(int argc, char* argv[]) {
             // run normally if the error happens in the last time step. The results saved so far are kept.
             std::cerr << "0d solver :: ERROR: at time " << time << ": " << e.what() << ". Aborting the coupled simulation." << std::endl;
             model0d->closeOutputFiles();
+            model0d->closeCouplingOutputFile();
             MPI_Abort(MPI_COMM_WORLD, 1);
         } catch (...) {
             std::cerr << "0d solver :: ERROR: at time " << time << ": unknown exception. Aborting the coupled simulation." << std::endl;
             model0d->closeOutputFiles();
+            model0d->closeCouplingOutputFile();
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
     }
 
     // close output file(s).
     model0d->closeOutputFiles();
+    model0d->closeCouplingOutputFile();
     // tell the coupler that the 0d solver has completed its time loop:
     // only reached at the end time (an error in the time loop aborts the job above)
     model0d->finaliseCoupling();
