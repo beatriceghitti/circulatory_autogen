@@ -875,21 +875,18 @@ def generate1DPythonSimInitFile(df_params, vess, nodes, sim_init_file, filename_
               f"({', '.join(names)})")
 
 
-    # order of the finite volume scheme (FVord) consistent with the ODE solver (checked by the 1d solver):
-    # 1 with explEul and with PETSc BDF1, 2 otherwise
-    if ODEsolver=='explEul' or (ODEsolver=='PETSC' and petsc_solver=='BDF1'):
+    # order of the finite volume scheme (FVord) consistent with the ODE solver of the 0d solver, CVODE or PETSc (a
+    # coupled model needs an implicit one, see check_coupled_ode_solver() in CVSCppGenerator.py; the 1d solver warns
+    # when the order of the ODE solver is below FVord): 1 with PETSc BDF1, 2 otherwise
+    if ODEsolver not in ('CVODE', 'PETSC'):
+        sys.exit(f"generate1DPythonSimInitFile :: ERROR: ODE solver {ODEsolver} of the 0D solver: a coupled 1D-0D model "
+                 "needs CVODE or PETSC")
+    if ODEsolver=='PETSC' and petsc_solver=='BDF1':
         FVord = 1
         ODEord = 1
     else:
         FVord = 2
-        if (ODEsolver=='Heun' or ODEsolver=='midpoint'):
-            ODEord = 2
-        elif ODEsolver=='RK4':
-            ODEord = 4
-        elif ODEsolver=='PETSC': # CN or BDF2
-            ODEord = 2
-        else: # ODEsolver = 'CVODE'
-            ODEord = -1
+        ODEord = 2 if ODEsolver=='PETSC' else -1 # PETSc CN or BDF2; CVODE: variable order
 
     config['numerics'] = {
         'CFL': 0.9,

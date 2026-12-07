@@ -43,23 +43,46 @@ enum CouplingTag {
     TAG_CONFIG  = 1,   // coupler -> 0d/1d : handshake, COUPLING_CONFIG_LENGTH doubles
                        //                    {N1d0d, number of global connections, T0, pre_time, sim_time, COUPLING_TOL_TIME,
                        //                     coupling_save_time(pre_time), coupling_end_time(pre_time, sim_time),
-                       //                     PETSc scheme code (see CouplingPetscScheme), N1d0dTot}
+                       //                     PETSc scheme code (see CouplingPetscScheme), N1d0dTot, COUPLING_PROTOCOL_VERSION}
     TAG_CONN    = 3,   // coupler -> 0d/1d : right after TAG_CONFIG, the 1d-0d connections of the coupler's connections file,
                        //                    N1d0dTot x COUPLING_CONN_NFIELDS values, row-major (see COUPLING_CONN_FIELDS)
     TAG_DONE    = 2,   // 0d/1d -> coupler : the solver has completed its time loop {final time, 0}
                        //                    (the coupler aborts the job if the 0d solver stops before the end time)
-    TAG_DT      = 10,  // 0d <-> coupler <-> 1d : {time, time step} within a global time step:
-                       //                         internal 0d time step, or {time reached, COUPLING_END_OF_STEP} at its end
+    TAG_DT      = 10,  // 0d <-> coupler <-> 1d : {time, time step} within a global time step: {time t of an evaluation
+                       //                         of the 0d right-hand side, t - t^n}, or {time reached, COUPLING_END_OF_STEP}
+                       //                         at its end
     TAG_DT_STEP = 11,  // 0d <-> coupler <-> 1d : {time, time step} at the start of a global time step
     TAG_DATA    = 20,  // 0d <-> coupler <-> 1d : N1d0d x COUPLING_DATA_LENGTH values (row-major),
                        //                         one row per one-to-one 1d-0d connection
-    TAG_VOL     = 30   // 1d -> coupler -> 0d : number of global connections x COUPLING_DATA_LENGTH values (row-major),
+    TAG_VOL     = 30,  // 1d -> coupler -> 0d : number of global connections x COUPLING_DATA_LENGTH values (row-major),
                        //                       one row per global connection (see "Global connections" below)
+    TAG_FLUX    = 40   // 0d -> coupler -> 1d : N1d0d x COUPLING_DATA_LENGTH values (row-major), once per global time step,
+                       //                       right after the end-of-step TAG_DT: one row {dM_k, M_k} [m3] per one-to-one
+                       //                       1d-0d connection k (see "1d-0d flux accumulators" below)
 };
 
 constexpr int COUPLING_DATA_LENGTH   = 2;  // doubles per time/time step message and per 1d-0d connection
-constexpr int COUPLING_CONFIG_LENGTH = 10; // doubles in the TAG_CONFIG handshake message
+constexpr int COUPLING_CONFIG_LENGTH = 11; // doubles in the TAG_CONFIG handshake message
 constexpr int COUPLING_CONFIG_PETSC_SCHEME = 8; // position of the PETSc scheme code in the TAG_CONFIG message
+constexpr int COUPLING_CONFIG_PROTOCOL_VERSION = 10; // position of the protocol version in the TAG_CONFIG message
+
+// Version of the message protocol, sent by the coupler in the handshake and checked by both solvers, so that a solver
+// built for another protocol stops at start-up instead of failing later on an unexpected message:
+// 2: with the 1d-0d flux accumulators (TAG_FLUX, and {t, t - t^n} in every TAG_DT of an evaluation); before it, the
+// handshake had 10 values and no version. The 1d solver has the same value (PROTOCOL_VERSION in auxMPIFunctions.py):
+// KEEP THEM IN SYNC.
+constexpr int COUPLING_PROTOCOL_VERSION = 2;
+
+// 1d-0d flux accumulators: the 0d model integrates, together with its own states and by the same ODE solver, 
+// one accumulator M_k per one-to-one connection k, with dM_k/dt = the flow from the 0d model into the node of the connection,
+// taken from the same variable as its volume equation. 
+// dM_k = M_k(t^{n+1}) - M_k(t^n) is then exactly the volume that the ODE solver moved out of the 0d volumes
+// through the connection in the global time step, whatever its tolerances, Newton iterations, history or retried steps.
+// The 0d solver sends {dM_k, M_k} at the end of each global time step (TAG_FLUX), and the 1d solver imposes dM_k as the
+// volume through the boundary faces of its vessels at the node: both solvers then move the same volume through each
+// 1d-0d interface, to round-off. Within the global time step, every evaluation of the 0d right-hand side still exchanges
+// its values with the 1d solver (TAG_DT, TAG_DATA), which answers at the time of the evaluation.
+
 constexpr double COUPLING_END_OF_STEP = -999.0; // time step value of the TAG_DT message that ends a global time step
 
 // Time synchronisation, checked by the coupler (which aborts the job on any mismatch):

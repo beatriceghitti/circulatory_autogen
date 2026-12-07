@@ -74,9 +74,9 @@ def generate_with_new_architecture(do_generation_with_fit_parameters=False,
         dtSample = inp_data_dict['dt']
         dtSolver = solver_info['dt_solver']
         nMaxSteps = solver_info['MaximumNumberOfSteps']
-        # PETSc time integration scheme (with the PETSc solver): petsc_solver in solver_info, by default CN for a
-        # coupled 1d-0d model and BDF2 for a fully 0d model (see get_petsc_solver())
-        petsc_solver = get_petsc_solver(solver_info.get('petsc_solver'), inp_data_dict['couple_to_1d'])
+        # PETSc time integration scheme (with the PETSc solver): petsc_solver in solver_info, by default BDF2 (see
+        # get_petsc_solver())
+        petsc_solver = get_petsc_solver(solver_info.get('petsc_solver'))
         # time window: the cpp model runs from 0 to pre_time + sim_time and saves its results from pre_time
         # (checked by get_time_window() in the generators)
         pre_time = inp_data_dict['pre_time']

@@ -18,11 +18,12 @@
 //               0d -> coupler -> 1d : TAG_DT_STEP {time, dt proposed by 0d}
 //               1d -> coupler -> 0d : TAG_DT_STEP {time, dt agreed}
 //     [each internal 0d time step / evaluation of the 0d right-hand side]
-//               0d -> coupler -> 1d : TAG_DT {time, internal dt}
+//               0d -> coupler -> 1d : TAG_DT {time t, t - t^n (t^n: time from the start of the global time step)}
 //               0d -> coupler -> 1d : TAG_DATA (all one-to-one 1d-0d connections)
 //               1d -> coupler -> 0d : TAG_DATA
 //     [end of the global time step]
 //               0d -> coupler -> 1d : TAG_DT {time reached, -999 = COUPLING_END_OF_STEP}
+//               0d -> coupler -> 1d : TAG_FLUX {dM_k, M_k} per one-to-one connection (1d-0d flux accumulators)
 //               1d -> coupler -> 0d : TAG_DT (echo)
 //   The coupler checks all the times and time steps it relays (see "Time synchronisation" in coupler_mpi_common.h).
 //               (if global connections, e.g. volume sum) 1d -> coupler -> 0d : TAG_VOL, their values
@@ -151,6 +152,13 @@ public:
         inputFold = config.value("inputFold", "./../CA_files/generated_models/aortic_bif_hybrid/");
         networkName = config.value("networkName", "aortic_bif_hybrid");
         ODEsolver = config.value("ODEsolver", "CVODE");
+        // a coupled model needs an implicit ODE solver: the generator refuses the explicit ones (explEul, Heun, midpoint, RK4) for coupled models
+        // (see check_coupled_ode_solver() in CVSCppGenerator.py).
+        if (ODEsolver != "CVODE" && ODEsolver != "PETSC") {
+            throw std::runtime_error("Coupler1d0d::init() : ODEsolver = " + ODEsolver + " in " + initFilePath
+                                     + ": a coupled 1d-0d model needs CVODE or PETSC (the explicit ODE solvers are only for "
+                                       "fully 0d models): regenerate the model");
+        }
         // PETSc time integration scheme, written by the generator (petsc_solver in solver_info of the user inputs):
         // required with the PETSc ODE solver, and checked by both solvers in the handshake (see CouplingPetscScheme)
         petscSolver = "";
@@ -302,9 +310,11 @@ public:
         // tolTime, tSave and tEnd: checked by the 0d solver, adopted by the 1d solver
         // (see COUPLING_TOL_TIME, coupling_save_time() and coupling_end_time() in coupler_mpi_common.h);
         // petscScheme: checked by both solvers (see CouplingPetscScheme); N1d0dTot: number of connections (one-to-one
-        // and global) in the TAG_CONN message that follows; N1d0dGlobal: rows of the TAG_VOL messages
+        // and global) in the TAG_CONN message that follows; N1d0dGlobal: rows of the TAG_VOL messages;
+        // COUPLING_PROTOCOL_VERSION: checked by both solvers
         std::vector<double> cfg = {static_cast<double>(N1d0d), static_cast<double>(N1d0dGlobal), T0, pre_time, sim_time,
-                                   tolTime, tSave, tEnd, static_cast<double>(petscScheme), static_cast<double>(N1d0dTot)};
+                                   tolTime, tSave, tEnd, static_cast<double>(petscScheme), static_cast<double>(N1d0dTot),
+                                   static_cast<double>(COUPLING_PROTOCOL_VERSION)};
         if (cfg.size() != COUPLING_CONFIG_LENGTH) {
             throw std::runtime_error("Coupler1d0d::handshake() : the handshake message does not have COUPLING_CONFIG_LENGTH values");
         }
@@ -329,6 +339,7 @@ public:
         std::vector<double> one_buffer_dt(DL);
         std::vector<double> zero_buffer_dt(DL);
         std::vector<double> one_buffer_vol(N1d0dGlobal*DL); // one row per global connection
+        std::vector<double> zero_buffer_flux(N1d0d*DL); // one row {dM_k, M_k} per one-to-one connection (TAG_FLUX)
         std::vector<double> zero_done(DL);
         std::vector<double> one_done(DL);
 
@@ -422,8 +433,25 @@ public:
                                      + num(stepEnd) + " (time " + num(timeGlob) + " + time step " + num(dtGlob) + ")");
                 }
 
-                // send time step data to the 1d solver
+                // the volumes moved by the 0d model through the one-to-one connections in the time step (1d-0d flux
+                // accumulators), relayed to the 1d solver right after the end of the time step
+                if (N1d0d > 0) {
+                    recv(zero_buffer_flux, rank0d, TAG_FLUX, "the volumes moved through the 1d-0d connections (TAG_FLUX)");
+                    for (size_t k = 0; k < zero_buffer_flux.size(); ++k) {
+                        if (!std::isfinite(zero_buffer_flux[k])) {
+                            throw std::runtime_error("in global time step " + std::to_string(step) + ": the 0d solver sent "
+                                                     + num(zero_buffer_flux[k]) + " as the " + (k%DL == 0 ? "volume moved"
+                                                     : "accumulated volume") + " through 1d-0d connection "
+                                                     + std::to_string(k/DL + 1) + ", which is not finite");
+                        }
+                    }
+                }
+
+                // send time step data to the 1d solver, then the volumes
                 send(zero_buffer_dt, rank1d, TAG_DT);
+                if (N1d0d > 0) {
+                    send(zero_buffer_flux, rank1d, TAG_FLUX);
+                }
                 // read time step data from the 1d solver and send it back to main0d
                 recv(one_buffer_dt, rank1d, TAG_DT, "the end of the global time step");
                 send(one_buffer_dt, rank0d, TAG_DT);

@@ -72,7 +72,7 @@ int main(int argc, char* argv[]) {
         std::cout << "arg[" << i << "]: " << std::quoted(argv[i]) << '\n';
     }
 
-    std::string ODEsolver; // ODE solver: "explEul" / "Heun" / "midpoint" / "RK4" / "CVODE" / "PETSC"
+    std::string ODEsolver; // ODE solver: "CVODE" or "PETSC" (a coupled model needs an implicit one, see check_coupled_ode_solver() in CVSCppGenerator.py)
     double T0 = -1.0; // cardiac period: parameter T of the model
     double pre_time = -1.0; // time simulated to reach a periodic steady state (results are not saved)
     double sim_time = -1.0; // time simulated after pre_time, with the results saved

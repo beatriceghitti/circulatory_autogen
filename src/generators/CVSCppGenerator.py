@@ -168,22 +168,48 @@ def get_cardiac_period(parameters_csv_abs_path): # OK
 # PETSc time integration schemes of the cpp solvers (with the PETSc ODE solver)
 PETSC_SOLVERS = {'CN': 'Crank-Nicolson', 'BDF1': 'BDF order 1 (backward Euler)', 'BDF2': 'BDF order 2'}
 
-def get_petsc_solver(petsc_solver, couple_to_1d):
+def get_petsc_solver(petsc_solver):
     '''
     PETSc time integration scheme of a cpp model: petsc_solver in solver_info of the user inputs (yaml file), one of
-    PETSC_SOLVERS, or by default CN for a coupled 1d-0d model and BDF2 for a fully 0d model.
+    PETSC_SOLVERS, or by default BDF2 (for a coupled 1d-0d model too: with the 1d-0d flux accumulators, every scheme
+    conserves the volume exchanged with the 1d solver, and BDF2, unlike CN, damps the stiff modes of the 0d model).
     The 0d solver is built with it (#define SOLVER_<scheme>). In a coupled model, it is also written in the coupler
     configuration file (PETSc_solver) and in the 1d input file (PETSc_solver in [numerics] of input.ini), and the
     coupler checks at start-up that both solvers use it (see CouplingPetscScheme in coupler_mpi_common.h).
     Exits with an error if it is not valid.
     '''
     if petsc_solver is None:
-        return 'CN' if couple_to_1d else 'BDF2'
+        return 'BDF2'
     if petsc_solver not in PETSC_SOLVERS:
         print(f"get_petsc_solver :: ERROR: petsc_solver = {petsc_solver!r} in solver_info of the user inputs: "
               f"use one of {', '.join(PETSC_SOLVERS)}")
         exit(1)
     return petsc_solver
+
+# ODE solvers of the cpp models: the explicit ones, hand-written in solveOneStep() with fixed stages, and the implicit
+# ones, CVODE (SUNDIALS) and PETSC (with the schemes of PETSC_SOLVERS). A coupled 1d-0d model needs an implicit one.
+EXPLICIT_ODE_SOLVERS = ('explEul', 'Heun', 'midpoint', 'RK4')
+COUPLED_ODE_SOLVERS = ('CVODE', 'PETSC')
+
+def check_coupled_ode_solver(solver, caller):
+    '''
+    Exits with an error if the ODE solver of a coupled 1d-0d model (solver in the user inputs) is not one of
+    COUPLED_ODE_SOLVERS. The explicit ODE solvers are only available for fully 0d models (the 1d solver keeps its own
+    for the 0d boundary conditions of a standalone 1d simulation): the 0d models of a coupled simulation are stiff
+    (e.g. heart valves, small inertances), and an explicit method, whose step is the coupling time step, is unstable
+    at any practical time step.
+    '''
+    if solver in COUPLED_ODE_SOLVERS:
+        return
+    implicit = f"CVODE or PETSC (with petsc_solver {', '.join(PETSC_SOLVERS)} in solver_info)"
+    if solver in EXPLICIT_ODE_SOLVERS:
+        print(f"{caller} :: ERROR: the ODE solver {solver} (solver in the user inputs) is explicit: a coupled 1d-0d model "
+              f"needs an implicit ODE solver, {implicit}. The explicit ODE solvers ({', '.join(EXPLICIT_ODE_SOLVERS)}) "
+              "are only available for fully 0d models: they are unstable with the stiff 0d models of a coupled simulation")
+    else:
+        print(f"{caller} :: ERROR: unknown ODE solver {solver!r} (solver in the user inputs): a coupled 1d-0d model "
+              f"needs {implicit}")
+    exit(1)
 
 # Functions of the generated code whose parameters are the same for every model, but whose body does not always use all
 # of them (e.g. getExternalVariablesVolume() in a model without global connection, or TSRHSfunc(), which does not need
@@ -657,12 +683,11 @@ class CVS0DCppGenerator(object):
         self.results_dir = os.path.join(os.path.abspath(results_dir), self.file_prefix)
         
         self.solver = solver
+        if self.couple_to_1d:
+            # CVODE or PETSc only (see check_coupled_ode_solver())
+            check_coupled_ode_solver(self.solver, 'CVS0DCppGenerator __init__')
         # PETSc time integration scheme (with the PETSc ODE solver), see get_petsc_solver()
-        self.petsc_solver = get_petsc_solver(petsc_solver, couple_to_1d)
-        if self.couple_to_1d and self.solver == 'PETSC' and self.petsc_solver == 'BDF2':
-            print("CVS0DCppGenerator __init__ :: WARNING: the 1d solver does not implement the 1d-0d coupling with BDF2 yet: "
-                  "the coupled simulation will stop at its first time step (use CN or BDF1 for petsc_solver in solver_info "
-                  "of the user inputs)")
+        self.petsc_solver = get_petsc_solver(petsc_solver)
         self.dtSample = dtSample
         self.dtSolver = dtSolver
         self.nMaxSteps = nMaxSteps
@@ -2372,6 +2397,8 @@ public:
     std::vector<double> zero_data_dt;    // {time, time step}, 0d -> coupler
     std::vector<double> parent_data_dt;  // {time, time step}, coupler -> 0d
     std::vector<double> parent_data_vol; // N1d0dGlobal x DATA_LENGTH (row-major), coupler -> 0d: global connections (TAG_VOL)
+    std::vector<double> zero_data_flux;  // N1d0d x DATA_LENGTH (row-major), 0d -> coupler: {dM_k, M_k} per connection (TAG_FLUX)
+    std::vector<double> accumulatorStart; // 1d-0d flux accumulators M_k at the start of the global time step
 
     // 1d-0d coupling diagnostics (sol0D_coupling.txt): 0d blood volume and 1d-0d flux accumulators at the output times
     std::ofstream outFileCoupling;
@@ -3644,16 +3671,7 @@ void Model0d::initialiseVariablesAndComputeConstants() {
         # TODO make the integration scheme implementation general
         solveOneStepFunction = """
         """
-#         if self.solver == 'CVODE':
-#             solveOneStepFunction += """
-# void Model0d::solveOneStepCVODE(double dtLoc)
-# {
-# """
-#         else:
-#             solveOneStepFunction += """
-# void Model0d::solveOneStepExpl(double dtLoc)
-# {
-# """
+
         # Rounding of times to the grid of tolTime: a coupled model uses the function shared with the coupler
         # (and mirrored by the 1d solver), a fully 0d model (no coupler_mpi_common.h) the same formula.
         if self.couple_to_1d:
@@ -3702,12 +3720,17 @@ void Model0d::solveOneStep(double dtLoc)
         voi = parent_data_dt[0];
         dt = parent_data_dt[1];
     }
+    // 1d-0d flux accumulators at the start of the global time step: their increments are sent at its end (TAG_FLUX)
+    for (int k = 0; k < N1d0d; ++k) {
+        accumulatorStart[k] = states[STATE_COUNT+k];
+    }
 """
 
         if self.solver == 'CVODE':
             solveOneStepFunction += """
     voiEnd = voi + dt;
     voiEnd = roundTime(voiEnd);
+    userData->tOld = voi; // t^n, start of the time step: func() sends t - t^n with each evaluation of the rates
 
     states = N_VGetArrayPointer_Serial(y);
 
@@ -3744,6 +3767,15 @@ void Model0d::solveOneStep(double dtLoc)
         zero_data_dt[0] = voi; // time reached at the end of the step, checked by the coupler
         zero_data_dt[1] = COUPLING_END_OF_STEP; // signal to coupler that time step is done
         MPI_Send(zero_data_dt.data(), DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_DT, MPI_COMM_WORLD);
+        // then the volumes moved through the one-to-one connections in the time step, from the 1d-0d flux accumulators:
+        // one row {dM_k, M_k} [m3] per connection (TAG_FLUX), which the 1d solver imposes at its coupled vessel ends
+        if (N1d0d>0) {
+            for (int k = 0; k < N1d0d; ++k) {
+                zero_data_flux[k*DATA_LENGTH+0] = states[STATE_COUNT+k] - accumulatorStart[k];
+                zero_data_flux[k*DATA_LENGTH+1] = states[STATE_COUNT+k];
+            }
+            MPI_Send(zero_data_flux.data(), N1d0d*DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_FLUX, MPI_COMM_WORLD);
+        }
         MPI_Recv(parent_data_dt.data(), DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_DT, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     }
 """
@@ -3805,6 +3837,15 @@ void Model0d::solveOneStep(double dtLoc)
         zero_data_dt[0] = voi; // time reached at the end of the step, checked by the coupler
         zero_data_dt[1] = COUPLING_END_OF_STEP; // signal to coupler that time step is done
         MPI_Send(zero_data_dt.data(), DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_DT, MPI_COMM_WORLD);
+        // then the volumes moved through the one-to-one connections in the time step, from the 1d-0d flux accumulators:
+        // one row {dM_k, M_k} [m3] per connection (TAG_FLUX), which the 1d solver imposes at its coupled vessel ends
+        if (N1d0d>0) {
+            for (int k = 0; k < N1d0d; ++k) {
+                zero_data_flux[k*DATA_LENGTH+0] = states[STATE_COUNT+k] - accumulatorStart[k];
+                zero_data_flux[k*DATA_LENGTH+1] = states[STATE_COUNT+k];
+            }
+            MPI_Send(zero_data_flux.data(), N1d0d*DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_FLUX, MPI_COMM_WORLD);
+        }
         MPI_Recv(parent_data_dt.data(), DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_DT, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     }
 """
@@ -3920,10 +3961,8 @@ void Model0d::solveOneStep(double dtLoc)
         exit(1);
     }
 """
-            # explicit schemes: stop at the first state that is not finite after the step (CVODE and PETSc detect a
-            # failing solution themselves); in a coupled model, the values received from the 1d solver are a possible
-            # cause too
-            received_hint = (" << \" (or check the values received from the 1d solver)\"" if self.couple_to_1d else "")
+            # explicit schemes (fully 0d models only, see check_coupled_ode_solver()): stop at the first state that is
+            # not finite after the step (CVODE and PETSc detect a failing solution themselves)
             solveOneStepFunction += """
     // Stop if the step gave a state that is not finite (inf or NaN), e.g. with a time step too large for the fastest
     // dynamics of the model, instead of continuing and writing NaN results
@@ -3932,25 +3971,13 @@ void Model0d::solveOneStep(double dtLoc)
             std::cerr << \"0d solver :: ERROR: the \" << solver_0d << \" solution is not finite at t = \" << roundTime(voi+dt)
                       << \" s: state \" << STATE_INFO[i].component << \"/\" << STATE_INFO[i].name << \" = \" << states[i]
                       << \". The solver time step (\" << dt << \" s) is probably too large for this model: use a smaller \"
-                      << \"MaximumStep in solver_info, or the CVODE or PETSc solver\"""" + received_hint + """ << std::endl;
+                      << \"MaximumStep in solver_info, or the CVODE or PETSc solver\" << std::endl;
             exit(1);
         }
     }
 
     voi += dt;
     voi = roundTime(voi);
-"""
-
-            if self.couple_to_1d:
-                solveOneStepFunction += """
-    if (N1d0dTot>0){
-        // end of the global time step: the coupler checks the time reached and relays it to the 1d solver, which echoes it
-        // (dt keeps the time step agreed at the start of the step, the one taken)
-        zero_data_dt[0] = voi; // time reached at the end of the step, checked by the coupler
-        zero_data_dt[1] = COUPLING_END_OF_STEP; // signal to coupler that time step is done
-        MPI_Send(zero_data_dt.data(), DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_DT, MPI_COMM_WORLD);
-        MPI_Recv(parent_data_dt.data(), DATA_LENGTH, MPI_DOUBLE, coupler_rank, TAG_DT, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-    }
 """
 
             solveOneStepFunction += """
@@ -4065,8 +4092,7 @@ public:
     Model0d::FunctionType computeRates() const;
     void* cvodeMem() const;
 
-    sunrealtype tOld = 0.0;
-    long int nstOld = 0;
+    sunrealtype tOld = 0.0; // start of the current time step (t^n)
 
 private:
     double *mVariables;
@@ -4153,33 +4179,11 @@ int func(double voi_, N_Vector y, N_Vector yDot, void *userData)
     // - user_data : the user_data pointer
 
     UserOdeData *realUserData = static_cast<UserOdeData*>(userData);
-    sunrealtype t_solver;
-    sunrealtype hcur;
-    long int nst;
-    sunrealtype dtLoc;
-
-    CVodeGetCurrentTime(realUserData->cvodeMem(), &t_solver);
-    CVodeGetCurrentStep(realUserData->cvodeMem(), &hcur); // current internal time step
-    CVodeGetNumSteps(realUserData->cvodeMem(), &nst); // total internal steps so far
-
-    if (nst == realUserData->nstOld){{
-        // CVODE did not take a step
-        dtLoc = 0.0;
-        // std::cout << std::setprecision(20)
-        //             << "WARNING: CVODE did not take a step at time " << voi_
-        //             << " with solver time " << t_solver
-        //             << std::endl;
-    }} else {{
-        dtLoc = hcur;
-        realUserData->nstOld = nst;
-    }} 
-    // std::cout << std::setprecision(20)
-    //                 << "CVODE has internal time step " << dtLoc
-    //                 << " at time " << voi_
-    //                 << " with previous time " << realUserData->tOld
-    //                 << std::endl;
-
-    realUserData->tOld = voi_;
+    // time from the start of the global (coupling) time step to this evaluation of the rates, t - t^n, sent to the 1d
+    // solver in a coupled model (tOld: t^n, set by Model0d::solveOneStep() before CVode). Every evaluation is answered
+    // at its own time: the first evaluation of a step, those of the Newton iterations and of the Jacobian columns, and
+    // those of a step that fails and is retried.
+    const sunrealtype dtLoc = voi_ - realUserData->tOld;
 
     realUserData->computeRates()(voi_, dtLoc, N_VGetArrayPointer_Serial(y), 
                             N_VGetArrayPointer_Serial(yDot), realUserData->variables());
@@ -4764,7 +4768,9 @@ class CVS1DPythonGenerator(object):
         # print(self.initFiles1dFold, os.path.exists(self.initFiles1dFold))
 
         self.ODEsolver = solver
-        self.petsc_solver = get_petsc_solver(petsc_solver, True)
+        # ODE solver of the 0d solver, CVODE or PETSc only (see check_coupled_ode_solver())
+        check_coupled_ode_solver(self.ODEsolver, 'CVS1DPythonGenerator __init__')
+        self.petsc_solver = get_petsc_solver(petsc_solver)
         self.dtSample = dtSample
         self.dtSolver = dtSolver
         self.pre_time, self.sim_time, self.dtSample = get_time_window(pre_time, sim_time, dtSample)
