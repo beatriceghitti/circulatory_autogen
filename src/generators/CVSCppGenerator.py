@@ -2962,7 +2962,7 @@ void Model0d::set_ode_solver(std::string ODEsolver)
 #ifdef SOLVER_CN
     PETSC_CHECK(TSSetType(ts, TSCN)); // set the solution method: Crank-Nicolson
     PETSC_CHECK(TSSetTimeStep(ts, {self.dtSolver})); // set the initial time step
-    PETSC_CHECK(TSSetMaxSteps(ts, std::numeric_limits<PetscInt>::max())); // maximum number of time steps: no limit
+    PETSC_CHECK(TSSetMaxSteps(ts, std::numeric_limits<PetscInt>::max())); // no limit here: set for each step in Model0d::solveOneStep()
     // PETSC_CHECK(TSSetMaxTime(ts, 10.));
     // No other options needed
 #endif
@@ -2971,7 +2971,7 @@ void Model0d::set_ode_solver(std::string ODEsolver)
     PETSC_CHECK(TSSetType(ts, TSBDF)); // set the solution method: backward differentiation formula (BDF)
     PETSC_CHECK(TSBDFSetOrder(ts, 1));
     PETSC_CHECK(TSSetTimeStep(ts, {self.dtSolver})); // set the initial time step
-    PETSC_CHECK(TSSetMaxSteps(ts, std::numeric_limits<PetscInt>::max())); // maximum number of time steps: no limit
+    PETSC_CHECK(TSSetMaxSteps(ts, std::numeric_limits<PetscInt>::max())); // no limit here: set for each step in Model0d::solveOneStep()
     // PETSC_CHECK(TSSetMaxTime(ts, 10.));
 
     // Fixed time steps (the default TSBDF adaptor would change them)
@@ -2985,7 +2985,7 @@ void Model0d::set_ode_solver(std::string ODEsolver)
     PETSC_CHECK(TSSetType(ts, TSBDF)); // set the solution method: backward differentiation formula (BDF)
     PETSC_CHECK(TSBDFSetOrder(ts, 2));
     PETSC_CHECK(TSSetTimeStep(ts, {self.dtSolver})); // set the initial time step
-    PETSC_CHECK(TSSetMaxSteps(ts, std::numeric_limits<PetscInt>::max())); // maximum number of time steps: no limit
+    PETSC_CHECK(TSSetMaxSteps(ts, std::numeric_limits<PetscInt>::max())); // no limit here: set for each step in Model0d::solveOneStep()
     // PETSC_CHECK(TSSetMaxTime(ts, 10.));
 
     // Fixed time steps (the default TSBDF adaptor would change them)
@@ -3009,6 +3009,9 @@ void Model0d::set_ode_solver(std::string ODEsolver)
     PETSC_CHECK(TSSetMaxSNESFailures(ts, PETSC_UNLIMITED)); // maximum number of failed Newton solves in the whole run: no limit
     // The program stops (DIVERGED_STEP_REJECTED) after 10 retries of the same step (smallest step ~ dt*4^-10).
     PETSC_CHECK(TSSetMaxStepRejections(ts, 10)); // maximum number of retries of each step (PETSc default, set explicitly)
+    // That limit only counts consecutive retries, and the shortened step is kept for the rest of the solver step (no
+    // adaptor): failures that keep coming back would shrink the step without bound. Model0d::solveOneStep() therefore
+    // also limits the number of steps in each solver step (MaximumNumberOfSteps of solver_info).
     // The last of the shortened steps ends exactly at the end of the solver step (TSSetMaxTime in solveOneStep), so
     // the output times and the coupling times stay exact. The default would step over it.
     PETSC_CHECK(TSSetExactFinalTime(ts, TS_EXACTFINALTIME_MATCHSTEP)); // shorten the last step to end exactly at the final time
@@ -3798,6 +3801,13 @@ void Model0d::solveOneStep(double dtLoc)
     PETSC_CHECK(TSSetTime(ts, voi)); // start from voi (rounded, or the agreed time in a coupled run)
     PETSC_CHECK(TSSetTimeStep(ts, dt)); // set time step
     PETSC_CHECK(TSSetMaxTime(ts, voiEnd)); // set final time for the current one-step solve
+    // At most MaximumNumberOfSteps (solver_info) steps in this solver step, as CVODE (CVodeSetMaxNumSteps). After a
+    // failed Newton solve, the shortened step is kept for the rest of the solver step and each new failure shortens it
+    // again, while TSSetMaxStepRejections only counts consecutive retries: failures that keep coming back would
+    // otherwise shrink the step without bound, and the run would go on with ever smaller steps instead of stopping.
+    PetscInt stepStart;
+    PETSC_CHECK(TSGetStepNumber(ts, &stepStart)); // steps taken since the start of the run
+    PETSC_CHECK(TSSetMaxSteps(ts, stepStart + """ + str(int(self.nMaxSteps)) + """));
     // Take one time step of size dt: TSSolve stops when it reaches the final time set above (after shorter steps if the
     // step had to be retried, see TSSetMaxSNESFailures in set_ode_solver()).
     // If the step fails, stop the program (as for CVODE). Returning instead would leave the time unchanged, and the
@@ -3813,11 +3823,18 @@ void Model0d::solveOneStep(double dtLoc)
 
     PetscReal t;
     PETSC_CHECK(TSGetTime(ts, &t));
-    // TSSolve can also stop before the final time without failing, e.g. when the TS object reaches its maximum number
-    // of steps: the time would then not advance, and the time loop would repeat this step forever
+    // TSSolve can also stop before the final time without failing, when it reaches the maximum number of steps set
+    // above (CONVERGED_ITS): the time would then not advance, and the time loop would repeat this step forever
     if (std::fabs(t - voiEnd) > tolTime) {
         std::cerr << "0d solver :: ERROR: PETSc TSSolve stopped at t = " << t << " before the end of the time step from "
-                  << voi << " to " << voiEnd << " (" << TSConvergedReasons[tsReason] << "). Exiting." << std::endl;
+                  << voi << " to " << voiEnd << " (" << TSConvergedReasons[tsReason] << ")";
+        if (tsReason == TS_CONVERGED_ITS) {
+            PetscReal dtLast;
+            PETSC_CHECK(TSGetTimeStep(ts, &dtLast));
+            std::cerr << ", after """ + str(int(self.nMaxSteps)) + """ steps (MaximumNumberOfSteps in solver_info): failed Newton "
+                      << "solves kept shortening the step, down to " << dtLast << " s";
+        }
+        std::cerr << ". Exiting." << std::endl;
         exit(1);
     }
     voi = roundTime(t); // rounded as in the other solvers, so that it cannot drift

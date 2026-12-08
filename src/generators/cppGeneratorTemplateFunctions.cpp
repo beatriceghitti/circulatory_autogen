@@ -333,10 +333,10 @@ int Model0d::initCoupling(int couplerRank, double T0, double pre_time, double si
     const int petscScheme = PETSC_SCHEME_NONE; // not built with the PETSc ODE solver
 #endif
     
-const double mine[COUPLING_CONFIG_LENGTH] = {static_cast<double>(N1d0d), static_cast<double>(N1d0dGlobal), T0, pre_time, sim_time,
-                                                 tolTime, coupling_save_time(pre_time), coupling_end_time(pre_time, sim_time),
-                                                 static_cast<double>(petscScheme), static_cast<double>(N1d0dTot),
-                                                 static_cast<double>(COUPLING_PROTOCOL_VERSION)};
+    const double mine[COUPLING_CONFIG_LENGTH] = {static_cast<double>(N1d0d), static_cast<double>(N1d0dGlobal), T0, pre_time, sim_time,
+                                                tolTime, coupling_save_time(pre_time), coupling_end_time(pre_time, sim_time),
+                                                static_cast<double>(petscScheme), static_cast<double>(N1d0dTot),
+                                                static_cast<double>(COUPLING_PROTOCOL_VERSION)};
     // the message protocol must be the same in the coupler, in this main0d and in the 1d solver
     const int protocolCoupler = static_cast<int>(cfg[COUPLING_CONFIG_PROTOCOL_VERSION]);
     if (protocolCoupler != COUPLING_PROTOCOL_VERSION) {
