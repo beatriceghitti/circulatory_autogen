@@ -156,7 +156,7 @@ Before doing calibration, a solver for the model needs to be chosen
     - **dt_solver**: solver time step (for CVODE this sets `MaximumStep` when provided)
     - **petsc_solver**: time integration scheme of the `PETSC` solver of C++ models: `CN` (Crank-Nicolson), `BDF1` (backward Euler) or `BDF2`. Default: `BDF2`. In a coupled model, the 0D and 1D solvers use the same scheme, which the coupler checks at start-up.
     - **MaximumStep**: maximum step size for adaptive solvers
-    - **MaximumNumberOfSteps**: maximum number of substeps before stepping
+    - **MaximumNumberOfSteps**: maximum number of substeps before stepping. For C++ models, the maximum number of steps the `CVODE` or `PETSC` solver takes within one time step of the model (with `PETSC`, the steps shortened after failed Newton solves): the model stops with an error when it is reached.
     - **method**: any method for `solve_ivp`, e.g. `RK45`, `BDF`, etc.
 
 
