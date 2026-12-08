@@ -105,7 +105,7 @@ def test_generate_cpp_model_succeeds(base_user_inputs, resources_dir, temp_outpu
         'file_prefix': 'aortic_bif_1d',
         'input_param_file': 'aortic_bif_1d_parameters.csv',
         'model_type': 'cpp',
-        'solver': 'RK4',
+        'solver': 'CVODE', #'RK4'
         'couple_to_1d': True,
         'cpp_generated_models_dir': temp_output_dir,
         'cpp_1d_model_config_path': None,
