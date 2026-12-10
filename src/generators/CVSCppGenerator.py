@@ -485,6 +485,7 @@ def analyse_coupling_connections(connections, lines_after, depends_on, variable_
     code = ""
     plans = []
     errors = []
+    solve_together = False # a sent value depends on the value received by another connection (hint below)
     # The received variables are set by the exchange, not computed by the 0d model: each connection needs its own, and
     # no connection can send one of them (as its value or as its resistance), it would send back a received value.
     received_by = {}
@@ -524,6 +525,7 @@ def analyse_coupling_connections(connections, lines_after, depends_on, variable_
             errors.append(f"{conn['where']}: the {sent_name} sent, {name(sent)}, depends on the values received by other "
                           f"connections, {', '.join(name(k) for k in sorted(others))}: the 1d solver would have to "
                           "solve these connections together, which it does not do.")
+            solve_together = True
             continue
         # lines computing the sent variable from the received one, in their order
         needed = {sent}
@@ -587,7 +589,17 @@ def analyse_coupling_connections(connections, lines_after, depends_on, variable_
                            f"and R = {'' if sign > 0 else '-'}1/coefficient; {name(received)} = P0D {'+' if sign > 0 else '-'} R*q")
         plans.append({'affine': True, 'converted': not flow_bc and not cancels, 'description': description})
     if errors:
-        raise RuntimeError("1d-0d coupling: configurations that cannot be coupled:\n  " + "\n  ".join(errors))
+        message = "1d-0d coupling: configurations that cannot be coupled:\n  " + "\n  ".join(errors)
+        if solve_together:
+            message += ("\nHINT: a value sent to a 1d vessel depends, with no state in between, on the value received from "
+                        "another 1d vessel. This is typically a split or merge junction with a viscous term (R_v, "
+                        "K_tube_visco), whose ports on the two 1d vessels share one pressure. Replace it with a module "
+                        "that sends a flow state to each 1d vessel: split_to1d vp (vp_split_to1d_type) for a split, or "
+                        "merge_from1d pv (pv_merge_from1d_type) for a merge, both with the linear tube law of vp_type "
+                        "and pv_type. Alternatively, use a junction without the viscous term (e.g. split_junction "
+                        "vv_novisco), or put a 0d module at one of the two ports. "
+                        "src/utilities/check_coupling_modules.py lists the modules and the pairs of ports concerned.")
+        raise RuntimeError(message)
     return code, plans
 
 class CVS0DCppGenerator(object):
