@@ -9,6 +9,7 @@ import sys
 from parsers.PrimitiveParsers import CSVFileParser, JSONFileParser
 from models.LumpedModels import CVS0DModel
 from checks.LumpedModelChecks import LumpedCompositeCheck, LumpedBCVesselCheck, LumpedIDParamsCheck, LumpedPortVariableCheck
+from generators.coupling_ports_1d0d import coupled_variables_1d0d, CouplingPortError
 import pandas as pd
 import numpy as np
 import json
@@ -628,6 +629,9 @@ class CSV0DModelParser(object):
         # TODO get the required params from the BG modules
         #  maybe have a config file for each module that specifies the cellml model and the required constants
         required_params = []
+        # parameters of the variables that the 1d solver sets in the coupled run (see below), filled in when they are not
+        # in the parameters file
+        params_set_by_1d = []
         num_params = 0
         # Add pulmonary parameters # TODO put this into the for loop when pulmonary vessels are modules
         # TODO include units and model_environment in the appended item so they can be included
@@ -654,6 +658,15 @@ class CSV0DModelParser(object):
                                    i in range(len(vessel_tup.variables_and_units)) if
                                    vessel_tup.variables_and_units[i][3] in ['boundary_condition']]
 
+            # q_sum of the volume_sum_1D module (added by the parser when a volume_sum module has 1d vessels as inputs) is
+            # the blood volume of the 1d vessels: in the coupled run the 1d solver sets it at the start and after every
+            # coupling step, so its value in the parameters file is never used. If it is not in the parameters file, it
+            # is filled in below instead of being marked EMPTY_MUST_BE_FILLED.
+            if vessel_tup.vessel_type == 'FV1D_volume_sum':
+                params_set_by_1d += [vessel_tup.variables_and_units[i][0] + str_addon for
+                                     i in range(len(vessel_tup.variables_and_units)) if
+                                     vessel_tup.variables_and_units[i][3] in ['boundary_condition']]
+
             # dont add str_addon if global_constant
             required_params += [(vessel_tup.variables_and_units[i][0],
                                  vessel_tup.variables_and_units[i][1],vessel_tup.variables_and_units[i][3])  for
@@ -670,6 +683,30 @@ class CSV0DModelParser(object):
         # required_params.append([f'beta_g', 'dimensionless', 'systemic'])
         # required_params.append([f'gain_int', 'dimensionless', 'systemic'])
         # num_params += 2
+
+        # The variable that a 0d module coupled to a 1d vessel receives from the 1d solver (the pressure or the flow of its
+        # vessel_port at the side of the 1d vessel, see coupled_variables_1d0d(), which the C++ generator also uses) is
+        # set by the 1d solver after every coupling step (and is 0 until the first exchange), so its value in the
+        # parameters file is never used. If it is a boundary condition (no 0d module sets it) that is not in the
+        # parameters file, it is filled in below, as q_sum of the volume_sum_1D module. As in the C++ generator
+        # (annotate_cellml()), the 1d vessels coupled to 0d modules are the rows of vessel_type FV1D_vessel.
+        names_1d = set(vessels_df.loc[vessels_df["vessel_type"] == "FV1D_vessel", "name"])
+        for vessel_tup in vessels_df.itertuples():
+            if (vessel_tup.vessel_type == "FV1D_vessel" or vessel_tup.variables_and_units is None
+                    or vessel_tup.variables_and_units == 'None' or len(vessel_tup.variables_and_units) == 0):
+                continue
+            for side, neighbours in (("exit", vessel_tup.out_vessels), ("entrance", vessel_tup.inp_vessels)):
+                for vessel_1d in neighbours:
+                    if vessel_1d not in names_1d:
+                        continue
+                    try:
+                        coupled = coupled_variables_1d0d(vessels_df, vessel_tup, side, vessel_1d)
+                    except CouplingPortError as e:
+                        print(f"__reduce_parameters_array :: ERROR: {e}")
+                        sys.exit(1)
+                    if [coupled['received'], 'boundary_condition'] in [[variable[0], variable[3]] for variable
+                                                                         in vessel_tup.variables_and_units]:
+                        params_set_by_1d.append(coupled['received'] + f'_{vessel_tup.name}')
 
         required_params_unique = []
         for entry in required_params:
@@ -698,9 +735,14 @@ class CSV0DModelParser(object):
                 parameters_list.append(new_entry)
                 # overwrite 2 index with local or global, it doesn't matter where the
             except:
-                # the other entries apart from name in this row are left empty
-                new_entry = ([param_tuple[0], param_tuple[1], param_tuple[2],
-                                     'EMPTY_MUST_BE_FILLED', 'EMPTY_MUST_BE_FILLED'])
+                if param_tuple[0] in params_set_by_1d and not actually_exit:
+                    new_entry = [param_tuple[0], param_tuple[1], param_tuple[2], '0.0', 'set_by_1d_solver']
+                    print(f'{param_tuple[0]} is not in the parameters file: set to 0.0, since the 1d solver sets it '
+                          f'in the coupled run')
+                else:
+                    # the other entries apart from name in this row are left empty
+                    new_entry = ([param_tuple[0], param_tuple[1], param_tuple[2],
+                                         'EMPTY_MUST_BE_FILLED', 'EMPTY_MUST_BE_FILLED'])
                 parameters_list.append(new_entry)
                 if actually_exit:
                     sys.exit(1)

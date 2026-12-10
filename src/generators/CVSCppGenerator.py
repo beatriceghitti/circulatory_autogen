@@ -19,6 +19,7 @@ sys.path.append(os.path.join(root_dir, 'src'))
 from generators.CVSCellMLGenerator import CVS0DCellMLGenerator
 from parsers.PrimitiveParsers import CSVFileParser
 from generators.Python1DModelFilesGenerator import generate1DPythonModelFiles, generate1DPythonSimInitFile
+from generators.coupling_ports_1d0d import coupled_variables_1d0d, CouplingPortError
 site_pkg_path = [p for p in sys.path if 'site-packages' in p][0]
 opencor_root = site_pkg_path.split('/Python/')[0]
 
@@ -760,116 +761,27 @@ class CVS0DCppGenerator(object):
 
     def __append_1d_coupling(self, vessel_tup, side, vessel_1d): # OK
         '''
-        Find the variables of the 0d module vessel_tup that are exchanged with the 1d (FV) vessel vessel_1d, connected
-        to one of its vessel_ports in its entrance_ports (side 'entrance') or exit_ports (side 'exit'), and append them
-        to the lists of the 1d-0d connections.
-
-        Flow bc (the 0d module receives the flow from the 1d vessel): the module sends the pressure of the vessel_port,
-        and the resistance of its FV_resistance_port if it has one (a resistance applied by the 1d solver only).
-        Pressure bc (the module receives the pressure): the module sends the flow of the vessel_port, and no resistance.
-        In each list of ports, the k-th FV_resistance_port belongs to the k-th vessel_port.
+        Append the variables of the 0d module vessel_tup that are exchanged with the 1d (FV) vessel vessel_1d, connected
+        to one of its vessel_ports in its entrance_ports (side 'entrance') or exit_ports (side 'exit'), to the lists of
+        the 1d-0d connections. Which variables these are is decided by coupled_variables_1d0d() (coupling_ports_1d0d.py),
+        which the model parser also uses: the parameter of the variable that the module receives is filled in when it is
+        not in the parameters file, since the 1d solver sets it.
 
         Exits with an error for a configuration that cannot be coupled. How the variables sent depend on the variables
         received is analysed later, in generate_cpp(), once libCellML has analysed the model
         (see analyse_coupling_connections()).
         '''
-        vessels_df = self.model.vessels_df
         module = f"0d module {vessel_tup.name} (module_type {vessel_tup.module_type}, BC_type {vessel_tup.BC_type})"
 
         def error(message):
             print(f"__append_1d_coupling :: ERROR: coupling of the 1d vessel {vessel_1d} to the {side} of the {module}: {message}")
             exit(1)
 
-        def vessel_type_of(name):
-            return vessels_df.loc[vessels_df["name"] == name, "vessel_type"].iloc[0]
-
-        def is_multi_port(port):
-            return port.get("multi_port") in (True, 'True')
-
-        def takes_vessel_port(name):
-            # As in the CellML generator (__write_module_mapping_for_row): a neighbour is connected to one of the
-            # vessel_ports of this side of the module only if it has a vessel_port itself, in its entrance_ports or
-            # general_ports (out_vessels) or in its exit_ports or general_ports (inp_vessels). The other neighbours
-            # (e.g. baroreceptor, pressure_observer/flow_observer, material_prop_*, volume_sum) are connected through
-            # other port types, and take none: they must not be counted.
-            row = vessels_df.loc[vessels_df["name"] == name].iloc[0]
-            own_ports = row["entrance_ports"] if side == 'exit' else row["exit_ports"]
-            return any(port["port_type"] == "vessel_port" for port in list(own_ports) + list(row["general_ports"]))
-
-        ports = vessel_tup.entrance_ports if side == 'entrance' else vessel_tup.exit_ports
-        neighbours = list(vessel_tup.inp_vessels if side == 'entrance' else vessel_tup.out_vessels)
-        vessel_ports = [port for port in ports if port["port_type"] == "vessel_port"]
-        resistance_ports = [port for port in ports if port["port_type"] == "FV_resistance_port"]
-
-        # which vessel_port of the module is connected to the 1d vessel
-        if len(vessel_ports) == 0:
-            error(f"the module has no vessel_port in its {side}_ports.")
-        
-        if vessel_tup.name == 'heart':
-            # the vessel_port is found from the name of the 1d vessel
-            if side == 'exit':
-                def matches(port):
-                    return ((('aorta' in vessel_1d or 'aortic_root' in vessel_1d) and port["variables"][1] == 'u_root')
-                            or ('par' in vessel_1d and port["variables"][1] == 'u_par'))
-            else:
-                def matches(port):
-                    return (('ivc' in vessel_1d and port["variables"][0] == 'v_ivc')
-                            or ('svc' in vessel_1d and port["variables"][0] == 'v_svc')
-                            or ('pvn' in vessel_1d and port["variables"][0] == 'v_pvn'))
-            found = [k for k, port in enumerate(vessel_ports) if matches(port)]
-            if len(found) != 1:
-                error(f"{len(found)} vessel_ports of the heart match the name of the 1d vessel, instead of one "
-                      "(exit: 'aorta' or 'aortic_root' -> u_root, 'par' -> u_par; entrance: 'ivc', 'svc', 'pvn').")
-            k = found[0]
-        elif any(is_multi_port(port) for port in vessel_ports):
-            #XXX TODO Extend: For now, coupling generator refuses to couple a 1D vessel to a multi-port side
-            error("its vessel_port is a multi_port (junction module): coupling it to a 1d vessel is not supported.")
-        elif len(vessel_ports) == 1:
-            k = 0
-        elif side == 'exit':
-            # Several exit vessel_ports (e.g. split junction: v_out_1, v_out_2): the 1d vessel must get the one that
-            # the CellML generator (__write_module_mapping_for_row) leaves to it. The CellML generator connects them
-            # while processing the row of this module: it walks out_vessels in order and gives each one with a
-            # vessel_port the next free exit vessel_port. A 1d out_vessel also takes one (no mapping is written for it,
-            # but the port is marked as used), so the k-th out_vessel with a vessel_port gets the k-th exit
-            # vessel_port: k = position of the 1d vessel among the out_vessels with a vessel_port.
-            # Example: out_vessels = [z (0d), A_dn (1d)] -> z gets v_out_1, A_dn gets v_out_2 (k = 1).
-            # Example: out_vessels = [baro (baroreceptor), A_dn (1d), z (0d)] -> A_dn gets v_out_1 (k = 0), z gets
-            # v_out_2: baro takes no vessel_port, so k is not the position of A_dn in out_vessels.
-            # If an out_vessel is a Min_/MinNout_ junction, the CellML generator does not mark the ports as used
-            # (they are shared), so the rule does not hold.
-            if any(vessel_type_of(name).startswith(("Min_", "MinNout_")) for name in neighbours):
-                error("the module has several exit vessel_ports and one of its out_vessels is a Min_/MinNout_ "
-                      "junction: which vessel_port is connected to the 1d vessel is not defined.")
-            out_ports = [name for name in neighbours if vessel_type_of(name) == "FV1D_vessel" or takes_vessel_port(name)]
-            k = out_ports.index(vessel_1d)
-        else:
-            # Several entrance vessel_ports (e.g. merge junction: v_in_1, v_in_2). The CellML generator connects them
-            # while processing the rows of the upstream modules: each 0d inp_vessel with a vessel_port takes the first
-            # free entrance vessel_port of this module (an inp_vessel without one, e.g. a controller, takes none).
-            # The rows of the 1d vessels (module_format cpp) are skipped, so they never take one: the 0d inp_vessels
-            # get the first ports, and the 1d vessels the ones after them, in the order of inp_vessels (the CellML
-            # generator writes nothing for them, so this order is a choice made here).
-            # k = (number of 0d inp_vessels with a vessel_port) + (position of this 1d vessel among the 1d inp_vessels).
-            # Example: inp_vessels = [A_up (1d), z (0d)] -> z gets v_in_1, A_up gets v_in_2 (k = 1 + 0), which is
-            # not the position of A_up in inp_vessels.
-            # If an inp_vessel is a Nout_/MinNout_ junction, the CellML generator does not mark the ports as used
-            # (they are shared), so the rule does not hold.
-            if any(vessel_type_of(name).startswith(("Nout_", "MinNout_")) for name in neighbours):
-                error("the module has several entrance vessel_ports and one of its inp_vessels is a Nout_/MinNout_ "
-                      "junction: which vessel_port is connected to the 1d vessel is not defined.")
-            inp_1d = [name for name in neighbours if vessel_type_of(name) == "FV1D_vessel"]
-            inp_0d = [name for name in neighbours if vessel_type_of(name) != "FV1D_vessel" and takes_vessel_port(name)]
-            k = len(inp_0d) + inp_1d.index(vessel_1d)
-        
-        if k >= len(vessel_ports):
-            error(f"it would be connected to vessel_port {k+1}, but the module has only {len(vessel_ports)} vessel_ports "
-                  f"in its {side}_ports (check {'out' if side == 'exit' else 'inp'}_vessels in the vessel array).")
-
-        if len(resistance_ports) not in (0, len(vessel_ports)):
-            error(f"its {side}_ports have {len(resistance_ports)} FV_resistance_port(s) and {len(vessel_ports)} "
-                  "vessel_port(s): the k-th FV_resistance_port belongs to the k-th vessel_port, so there must be one for "
-                  "each vessel_port.")
+        try:
+            coupled = coupled_variables_1d0d(self.model.vessels_df, vessel_tup, side, vessel_1d)
+        except CouplingPortError as e:
+            print(f"__append_1d_coupling :: ERROR: {e}")
+            exit(1)
 
         component = self.cellml_model.component(vessel_tup.name)
 
@@ -880,30 +792,18 @@ class CVS0DCppGenerator(object):
                       "CellML (it must be listed as 'access' in variables_and_units of the module configuration).")
             return variable.id()
 
-        vessel_port = vessel_ports[k]
-        bc = vessel_tup.BC_type[0] if side == 'entrance' else vessel_tup.BC_type[1]
-        if bc == 'v': # flow bc: the module receives the flow, sends a pressure and a resistance
-            flow_or_pressure_bc = "flow"
-            input_id = variable_id(vessel_port["variables"][0], "vessel_port")
-            output_id = variable_id(vessel_port["variables"][1], "vessel_port")
-            if resistance_ports:
-                control_id = variable_id(resistance_ports[k]["variables"][0], "FV_resistance_port")
-            else:
-                control_id = None
-        elif bc == 'p': # pressure bc: the module receives the pressure, sends the flow
-            flow_or_pressure_bc = "pressure"
-            input_id = variable_id(vessel_port["variables"][1], "vessel_port")
-            output_id = variable_id(vessel_port["variables"][0], "vessel_port")
-            control_id = None
-            if resistance_ports:
-                print(f"WARNING :: coupling of the 1d vessel {vessel_1d} to the {side} of the {module}: the module "
-                      "receives the pressure and sends its flow, so its FV_resistance_port is not used.")
+        input_id = variable_id(coupled['received'], "vessel_port")
+        output_id = variable_id(coupled['sent'], "vessel_port")
+        if coupled['resistance'] is not None:
+            control_id = variable_id(coupled['resistance'], "FV_resistance_port")
         else:
-            error(f"unknown BC type {vessel_tup.BC_type} for a connection to a 1d vessel (expected 'v' or 'p' "
-                  f"for the {side}).")
+            control_id = None
+        if coupled['unused_resistance_port']:
+            print(f"WARNING :: coupling of the 1d vessel {vessel_1d} to the {side} of the {module}: the module "
+                  "receives the pressure and sends its flow, so its FV_resistance_port is not used.")
 
         self.connection_vessel_inlet_or_outlet.append("inlet" if side == 'entrance' else "outlet")
-        self.connection_vessel_flow_or_pressure_bc.append(flow_or_pressure_bc)
+        self.connection_vessel_flow_or_pressure_bc.append(coupled['bc'])
         self.port_input_variables.append(input_id)
         self.port_output_variables.append(output_id)
         self.control_variables.append(control_id)
